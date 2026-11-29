@@ -1,0 +1,57 @@
+# ============================================================================
+# LexSC .gitignore
+# Rule of thumb: commit what can't be regenerated (code, config, lockfile,
+# small fixtures, eval reports); ignore what scripts regenerate.
+# ============================================================================
+
+# --- Data (GBs, regenerable from public S3 via scripts/download_data.ps1) ----
+/data/
+/qdrant_data/
+# local model caches (fastembed / HF / sentence-transformers downloads)
+/models/
+/.cache/
+
+# --- Secrets ------------------------------------------------------------------
+.env
+.env.*
+# the template IS committed — it has no real values
+!.env.example          
+
+# --- Python environment & bytecode -------------------------------------------
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# --- Tool caches ---------------------------------------------------------------
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# --- Logs & scratch -----------------------------------------------------------
+logs/
+*.log
+scratch/
+*.tmp
+
+# --- Editor / OS --------------------------------------------------------------
+.vscode/*
+!.vscode/settings.json     # share interpreter/ruff settings if you want
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- NOT ignored on purpose (documenting intent) -------------------------------
+# uv.lock, .python-version      -> reproducible environment
+# tests/fixtures/*.pdf          -> 8 small real PDFs (CC-BY-4.0) for tests
+# eval/reports/                 -> ablation tables are portfolio evidence
+
+# --- Personal study material (kept local, not part of the repo) ---------------
+/prompts/
+/LEARNING_NOTES.md

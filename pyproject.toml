@@ -1,0 +1,85 @@
+# ============================================================================
+# LexSC — cited, abstaining RAG over Indian Supreme Court judgments
+# Single source of truth for packaging, dependencies and tool config.
+# ============================================================================
+
+[project]
+name = "lexsc"                          # distribution name; import name = folder src/lexsc
+version = "0.1.0"
+description = "LexSC: cited, abstaining RAG over Indian Supreme Court judgments"
+requires-python = ">=3.11"
+# NOTE: no `readme =` yet — hatchling errors if the file is missing. Add later.
+
+# --- Core runtime deps: ingestion + retrieval + API -------------------------
+# Lower bounds = "first version with the feature we rely on".
+# Exact versions are pinned in uv.lock -> reproducible builds.
+dependencies = [
+    # config
+    "pydantic>=2.7",
+    "pydantic-settings>=2.4",           # has YamlConfigSettingsSource; pulls python-dotenv
+    "pyyaml>=6.0",
+    # data exploration / metadata join
+    "pandas>=2.1",
+    "pyarrow>=15.0",                    # parquet engine for pandas
+    # PDF text extraction (import name is `fitz` / `pymupdf`)
+    "pymupdf>=1.24",
+    # token counting for chunk budgets
+    "tiktoken>=0.7",
+    # embeddings via ONNX runtime — no PyTorch -> light install, fast on CPU
+    "fastembed>=0.3",
+    # vector DB client; >=1.10 has the Query API (prefetch + RRF fusion)
+    "qdrant-client>=1.10",
+    # one interface to many LLM providers -> model swap via env var
+    "litellm>=1.40",
+    # API layer (Phase 8) — light, so install now
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+]
+
+# --- Opt-in extras: heavy / not needed yet ----------------------------------
+# Install with:  uv sync --extra rerank   (or --all-extras)
+[project.optional-dependencies]
+rerank = ["sentence-transformers>=3.0"]  # pulls PyTorch (large) -> Phase 5
+cache  = ["redis>=5.0"]                  # optional; in-memory fallback otherwise
+ocr    = ["pytesseract>=0.3.10"]         # also needs the Tesseract binary -> later
+
+# --- Dev-only tools (never shipped). `uv sync` installs this group by default.
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+    "httpx>=0.27",                      # FastAPI TestClient needs it (Phase 8)
+]
+
+# --- Build backend ----------------------------------------------------------
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lexsc"]                # explicit: package lives under src/
+
+# --- Ruff: linter + import sorter -------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]                  # tells isort what is first-party
+extend-exclude = ["data", "qdrant_data"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle errors / warnings
+    "F",        # pyflakes: unused imports, undefined names
+    "I",        # isort: deterministic import order
+    "UP",       # pyupgrade: modern syntax (X | None)
+    "B",        # bugbear: likely bugs (mutable default args, ...)
+    "SIM",      # simplifications
+]
+
+# --- Pytest -----------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"
+markers = [
+    "slow: needs real models or data (deselect with -m 'not slow')",
+]

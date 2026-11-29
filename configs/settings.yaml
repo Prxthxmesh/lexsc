@@ -1,0 +1,119 @@
+# ============================================================================
+# LexSC configuration — every tunable lives here; code never hardcodes these.
+# Override any key via env:  LEXSC_<SECTION>__<KEY>=value
+#   e.g.  LEXSC_RERANK__TOP_N=8   LEXSC_DATA__YEAR_START=2015
+# Secrets NEVER go here (see .env.example).
+# Relative paths are resolved from the project root by config.py.
+# ============================================================================
+
+env: dev                         # dev | test | prod
+
+# --- Data source & local layout (Phase 1–2) ---------------------------------
+data:
+  s3_bucket: indian-supreme-court-judgments
+  s3_region: ap-south-1
+  language: english
+  year_start: 2022               # dev range; later 2010–2025
+  year_end: 2023                 # inclusive
+  raw_dir: data/raw
+  extracted_dir: data/interim/extracted
+  chunks_dir: data/processed/chunks
+  # Filled in after Phase 2 exploration — never guessed:
+  metadata_join_key: null        # parquet column that matches PDF filenames
+  paragraph_regex: null          # confirmed numbered-paragraph pattern
+
+# --- PDF extraction (Phase 3) -------------------------------------------------
+extraction:
+  needs_ocr_chars_per_page: 200  # avg chars/page below this => scanned => needs_ocr
+  skip_existing: true            # idempotent re-runs
+
+# --- Cleaning (Phase 3) -------------------------------------------------------
+cleaning:
+  repeat_line_min_page_frac: 0.5 # line on >50% of pages => header/footer
+  min_pages_for_repeat_detection: 3   # too few pages => frequency is meaningless
+
+# --- Chunking (Phase 4) -------------------------------------------------------
+chunking:
+  strategy: paragraph            # paragraph | fixed  (fixed = ablation baseline)
+  tokenizer: cl100k_base         # tiktoken encoding used for budgets
+  target_tokens: 400             # incl. context header; bge limit is 512
+  overlap_paragraphs: 1
+  max_embed_tokens: 512          # bge-base hard limit -> we log truncation rate
+  fixed_size_tokens: 400         # baseline chunker
+  fixed_overlap_tokens: 50
+  include_context_header: true   # ablation switch: "+headers"
+
+# --- Embeddings (Phase 5) -----------------------------------------------------
+embedding:
+  dense_model: BAAI/bge-base-en-v1.5
+  dense_dim: 768
+  sparse_model: Qdrant/bm25
+  batch_size: 32
+  cache_dir: models              # git-ignored; keeps model downloads in-project
+  # BGE v1.5 recommends this instruction for short-query -> passage retrieval.
+  # Applied to queries only, never to passages. Ablate on/off.
+  query_instruction: "Represent this sentence for searching relevant passages: "
+
+# --- Vector store (Phase 5) ---------------------------------------------------
+qdrant:
+  url: null                      # null => local embedded mode at `path`
+  path: qdrant_data
+  collection: lexsc_judgments
+  dense_vector_name: dense
+  sparse_vector_name: bm25
+  upsert_batch_size: 64
+
+# --- Retrieval (Phase 5) ------------------------------------------------------
+retrieval:
+  mode: hybrid                   # dense_only | sparse_only | hybrid
+  prefetch_limit: 50             # candidates from EACH of dense and sparse
+  top_k: 50                      # fused candidates passed to the reranker
+
+# --- Reranking (Phase 5) ------------------------------------------------------
+rerank:
+  enabled: true                  # ablation switch: "+rerank"
+  model: BAAI/bge-reranker-base
+  top_n: 6                       # passages sent to the LLM
+  batch_size: 16
+  max_length: 512
+
+# --- Confidence gate / abstention (Phase 5–7) -----------------------------------
+gate:
+  # PLACEHOLDER — calibrated on the golden set in Phase 6. Not a tuned value.
+  min_rerank_score: 0.3          # best passage below this => abstain, skip LLM
+  min_sources: 1
+
+# --- LLM (Phase 7) ------------------------------------------------------------
+llm:
+  model: groq/openai/gpt-oss-20b # any LiteLLM model string
+  temperature: 0.0
+  reasoning_effort: low
+  max_tokens: 1024
+  timeout_s: 60
+  num_retries: 2
+
+# --- Cache (Phase 8) ----------------------------------------------------------
+cache:
+  redis_url: null                # null => in-memory TTL fallback
+  ttl_s: 3600
+  max_items: 1000
+  config_version: v1             # bump to invalidate cached answers after changes
+
+# --- API (Phase 8) ------------------------------------------------------------
+api:
+  host: 127.0.0.1
+  port: 8000
+  cors_origins:
+    - http://localhost:5173      # future React (Vite) dev server
+  max_question_chars: 1000
+
+# --- Logging ------------------------------------------------------------------
+log:
+  level: INFO
+  json_logs: false                    # true => JSON lines (for prod / log tooling)
+
+# --- Evaluation (Phase 6) -----------------------------------------------------
+eval:
+  golden_set: eval/golden_set.jsonl
+  reports_dir: eval/reports
+  k_values: [5, 10]
