@@ -81,6 +81,22 @@ def _resolve(path: Path) -> Path:
     return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
 
 
+def _compile(pattern: str, *, needs_group: bool = False) -> re.Pattern[str]:
+    """Compile a regex from config, turning errors into clear validation messages.
+
+    needs_group: the pattern must capture the paragraph number in group 1, because
+    chunk.py reads `int(match.group(1))`. A pattern without a group would only fail
+    there, mid-run; checking here makes it fail at startup instead.
+    """
+    try:
+        compiled = re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"invalid regex {pattern!r}: {exc}") from exc
+    if needs_group and compiled.groups < 1:
+        raise ValueError(f"regex {pattern!r} must capture the paragraph number in group 1")
+    return compiled
+
+
 # ----------------------------------------------------------------------------
 # Section models — one per pipeline stage, mirroring settings.yaml
 # ----------------------------------------------------------------------------
@@ -100,16 +116,54 @@ class DataSettings(_Section):
     raw_dir: Path
     extracted_dir: Path
     chunks_dir: Path
-    # Data facts: stay None until confirmed in Phase 2 (never guessed).
-    metadata_join_key: str | None = None
-    paragraph_regex: str | None = None
+
+    # --- Data facts confirmed in Phase 2 (evidence: docs/DATA_REPORT.md) ---------
+    # They were `str | None = None` until confirmed. Now they're required: a config
+    # without them is incomplete, and should fail at startup rather than run on guesses.
+
+    # Join (DATA_REPORT §5): doc_id = metadata[metadata_join_key]
+    #                              = PDF filename stem with pdf_stem_suffix removed.
+    metadata_join_key: str = Field(min_length=1)
+    pdf_stem_suffix: str  # "_EN" for the English tars; "" would mean "use the stem as-is"
+    date_format: str = Field(min_length=2)  # decision_date is text; never let pandas guess
+
+    # Paragraph numbering (DATA_REPORT §6). Every pattern captures the number in group 1.
+    paragraph_regex: str
+    paragraph_fallback_regexes: list[str]  # tried in order, per document
+    min_numbered_paras: PositiveInt  # a strategy needs >= this many in-sequence paras
+
+    # Where the court's own text starts (DATA_REPORT §6), tried tier by tier:
+    #   1. body_start_markers (searched anywhere in a line)
+    #   2. body_heading_regex (whole line, e.g. "ORDER" / "J U D G M E N T")
+    #   3. the first line matching paragraph_regex whose number is 1 (needs no setting)
+    body_start_markers: list[str] = Field(min_length=1)
+    body_heading_regex: str
 
     @field_validator("paragraph_regex")
     @classmethod
-    def _regex_compiles(cls, v: str | None) -> str | None:
+    def _paragraph_regex_ok(cls, v: str) -> str:
         # Catch a broken regex at startup, not when chunking 10k documents.
-        if v is not None:
-            re.compile(v)
+        _compile(v, needs_group=True)
+        return v
+
+    @field_validator("paragraph_fallback_regexes")
+    @classmethod
+    def _fallbacks_ok(cls, v: list[str]) -> list[str]:
+        for pattern in v:
+            _compile(pattern, needs_group=True)
+        return v
+
+    @field_validator("body_start_markers")
+    @classmethod
+    def _markers_ok(cls, v: list[str]) -> list[str]:
+        for pattern in v:
+            _compile(pattern)
+        return v
+
+    @field_validator("body_heading_regex")
+    @classmethod
+    def _heading_ok(cls, v: str) -> str:
+        _compile(v)
         return v
 
     @model_validator(mode="after")

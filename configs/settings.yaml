@@ -19,8 +19,23 @@ data:
   extracted_dir: data/interim/extracted
   chunks_dir: data/processed/chunks
   # Filled in after Phase 2 exploration — never guessed:
-  metadata_join_key: null        # parquet column that matches PDF filenames
-  paragraph_regex: null          # confirmed numbered-paragraph pattern
+  # confirmed join key
+  metadata_join_key: path            # metadata column holding doc_id
+  pdf_stem_suffix: "_EN"             # strip from the PDF filename stem to get doc_id
+  date_format: "%d-%m-%Y"            # decision_date is DD-MM-YYYY text; never infer
+  # paragraph numbering (measured on all 1,871 PDFs of 2022-2023)
+  paragraph_regex: '^(\d{1,3})(?:\.0)?\.\s+\S'     # "1. X" and "1.0. X"; group 1 = number
+  paragraph_fallback_regexes:                     # tried in order, per document
+    - '^\(?(\d{1,3})\)\s'                         # "(1) X" / "1) X"
+    - '^(\d{1,3})\s+[A-Z"“‘(]'                    # "1 The X" (risky: footnotes look alike)
+  min_numbered_paras: 3              # a strategy needs >= this many in-sequence paras
+
+  # Where the court's own text starts (tiered; first tier that matches wins)
+  body_start_markers:                # tier 1, searched anywhere in a line
+    - '(?i)\bof the Court (?:was|were) delivered\b'
+    - 'JUDGMENT\s*/\s*ORDER OF THE SUPREME COURT'
+  body_heading_regex: '^(?:J\s*U\s*D\s*G\s*E?\s*M\s*E\s*N\s*T|O\s*R\s*D\s*E\s*R)$'   # tier 2
+  # tier 3 (first "1." line) reuses paragraph_regex, so it needs no setting
 
 # --- PDF extraction (Phase 3) -------------------------------------------------
 extraction:
