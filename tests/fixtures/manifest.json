@@ -1,0 +1,104 @@
+{
+  "source": "s3://indian-supreme-court-judgments (CC-BY-4.0)",
+  "fixtures": [
+    {
+      "doc_id": "2022_16_635_641",
+      "categories": [
+        "old_layout"
+      ],
+      "filename": "2022_16_635_641_EN.pdf",
+      "year": 2022,
+      "source_tar": "tar/year=2022/english/english.tar",
+      "sha256": "46d029b7083e8570c8173e330ccfa14d9a3360dfcffd4f13fafc51ba85dc74c3",
+      "size_bytes": 47300
+    },
+    {
+      "doc_id": "2022_1_182_196",
+      "categories": [
+        "one_point_zero"
+      ],
+      "filename": "2022_1_182_196_EN.pdf",
+      "year": 2022,
+      "source_tar": "tar/year=2022/english/english.tar",
+      "sha256": "09ee20ed7552df87dfc270e9522b050066b5b204f5339af67d219def9249b8cc",
+      "size_bytes": 221631
+    },
+    {
+      "doc_id": "2022_2_819_819",
+      "categories": [
+        "unnumbered_order"
+      ],
+      "filename": "2022_2_819_819_EN.pdf",
+      "year": 2022,
+      "source_tar": "tar/year=2022/english/english.tar",
+      "sha256": "f0ba41d637d7ac5dd2a8ddd5a5ddbc49697836465ef5b4dd83d5d529499dc1c2",
+      "size_bytes": 82952
+    },
+    {
+      "doc_id": "2022_5_657_677",
+      "categories": [
+        "paren_numbered"
+      ],
+      "filename": "2022_5_657_677_EN.pdf",
+      "year": 2022,
+      "source_tar": "tar/year=2022/english/english.tar",
+      "sha256": "901a99a9e73247eae567e893eebcfb19cd07e69705deb5e394049b1a3a587a0e",
+      "size_bytes": 212014
+    },
+    {
+      "doc_id": "2022_8_800_820",
+      "categories": [
+        "low_text_pages"
+      ],
+      "filename": "2022_8_800_820_EN.pdf",
+      "year": 2022,
+      "source_tar": "tar/year=2022/english/english.tar",
+      "sha256": "a6cea1d6a5a9d2ef5ffe725f8d2900cd54e0d6493b77c34f5ed6612e983fcc21",
+      "size_bytes": 563942
+    },
+    {
+      "doc_id": "2023_10_913_916",
+      "categories": [
+        "quoted_numbered_list"
+      ],
+      "filename": "2023_10_913_916_EN.pdf",
+      "year": 2023,
+      "source_tar": "tar/year=2023/english/english.tar",
+      "sha256": "4f8ce5bff23ac8985021c5c3462e62053be976234a9a9382a8f31544ffd620ae",
+      "size_bytes": 124016
+    },
+    {
+      "doc_id": "2023_11_34_38",
+      "categories": [
+        "new_layout"
+      ],
+      "filename": "2023_11_34_38_EN.pdf",
+      "year": 2023,
+      "source_tar": "tar/year=2023/english/english.tar",
+      "sha256": "2129de4edf10189ebae5a9db609f81f061ad149a8a1e3371d30b48ed8342b3d1",
+      "size_bytes": 91194
+    },
+    {
+      "doc_id": "2023_4_916_938",
+      "categories": [
+        "opinion_restart"
+      ],
+      "filename": "2023_4_916_938_EN.pdf",
+      "year": 2023,
+      "source_tar": "tar/year=2023/english/english.tar",
+      "sha256": "eb0910b298738dbd8e83cdd50ebd52826be1730da5e518bc2d01d10fb4fa01fd",
+      "size_bytes": 590590
+    },
+    {
+      "doc_id": "2023_6_731_805",
+      "categories": [
+        "dehyphen_heavy"
+      ],
+      "filename": "2023_6_731_805_EN.pdf",
+      "year": 2023,
+      "source_tar": "tar/year=2023/english/english.tar",
+      "sha256": "1e0bdd40a08def75ffaaf51d78a4dd136cfd0e81f834b398b95e4a6bf6818b55",
+      "size_bytes": 721407
+    }
+  ]
+}
