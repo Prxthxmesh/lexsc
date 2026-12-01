@@ -261,3 +261,13 @@ false-positive sources are:
   by a stray space ("conﬁ rming", "oﬀ ences").Vocabulary vote: join 32,898, apart 318, unknown 156;
   manual review of top apart/unknown cases: all artifacts (plaintiff|s, fl|ed, off|end, Muzaffarabad)
   -> rule: always rejoin "<ligature> <lowercase>", then NFKC.
+
+## Cleaning results (Phase 3, clean.py on all 1,871 docs)
+- body_start: marker 1,757 | heading 65 | first_para 42 | none 7 (= Phase 2 counts).
+- Removed: margin letters 274,026; page numbers 44,313; SCR header lines 41,434; author headers
+  15,355; repeated titles (odd/even-only) 17,960; repeated titles (global) 4,702.
+  (Repeat keys ignore a trailing "[AUTHOR, J.]": +1,824 title lines vs the first version.)
+- Repaired: ligature splits 33,372; control chars 1,219; "N." line joins 2,103;
+  line-end hyphens kept 8,955 / dropped 299.
+- Pages empty after cleaning: 288 in 45 docs (image-only pages). Non-empty near-empty pages (28)
+  reviewed by hand: table/annexure headings, sign-offs, body text
