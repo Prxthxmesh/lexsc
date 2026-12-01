@@ -240,3 +240,24 @@ false-positive sources are:
 - `needs_ocr` threshold 200 flagged nothing. Per-page checks are still needed (`2023_6_992_1045`).
 - Inline footnotes look like `1 The…` paragraphs and stick to numbers (`187211`). Not handled yet.
 - Bench: the metadata `judge` column is inconsistent. The PDF bench line is a better source; verify in Phase 4.
+
+## Extraction (Phase 3, extractor_version 1, PyMuPDF 2.2)
+- 2022: 1,017 PDFs, 2023: 854 PDFs -> 1,871 JSONs; 0 errors, 0 duplicates.
+- needs_ocr (avg chars/page < 200): 0 docs.
+- Docs with >=1 page under 200 chars: 29 (2022), 24 (2023) = 53 (2.8%).
+- Speed: p50 22 ms/PDF, max 595 ms (first call includes warm-up); full run ~67 s.
+
+## Cleaning inputs (Phase 3, scripts/inspect_cleaning.py)
+- Near-empty pages: 316 in 53 docs; ~311 are image-only (furniture + running header, body is an
+  image: tables/annexures) -> content missing from text; per-page OCR backlog. 5 = real last pages.
+- Line-end hyphens: 7,036 in 1,368/1,871 docs. Corpus vote: keep 5,603 (80%), join 726, unknown
+  689, tie 18 -> mostly real compounds (sub-section, money-laundering). Digit breaks ("357-"/"A"):
+  1,638. Pages ending in "-": 257.
+- Repeated lines (frac 0.5): page number in 1,846/1,846 docs (>=4 pages), A..H in 1,542, SCR header
+  globally in 1,277 but odd/even-only in 568. Author headers "[NAME, J.]" odd/even-only, often glued
+  to the title line; running title sits at the END of odd-page text. Parity repetition also flags
+  body sentences quoted in the headnote -> must be restricted.
+- Ligatures: 304 docs (16%), 39,990 (ﬁ 23,959, ﬀ 9,385, ﬃ 5,335, ﬂ 1,261, ﬄ 50); 33,372 followed
+  by a stray space ("conﬁ rming", "oﬀ ences").Vocabulary vote: join 32,898, apart 318, unknown 156;
+  manual review of top apart/unknown cases: all artifacts (plaintiff|s, fl|ed, off|end, Muzaffarabad)
+  -> rule: always rejoin "<ligature> <lowercase>", then NFKC.
