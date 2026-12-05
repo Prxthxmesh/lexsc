@@ -42,3 +42,41 @@ Evidence for every decision: `docs/DATA_REPORT.md` (section in brackets).
 - `extract.py` stores chars per page. A doc-level average hid image-heavy pages.
 - Numbering restarts at 1 in about 13% of judgments (separate opinions), so `chunk.py`
   records an opinion/restart index.
+
+  ## Phase 4 — Chunk + metadata + pipeline
+
+D4.1 Chunks are offset spans into CleanResult.text (text == slice, stripped); chunk.py is pure
+     with an injected token counter (tests: whitespace counter; pipeline: tiktoken cl100k_base).
+D4.2 Budget = 400 tokens INCLUDING "header\n\n"; embed_text() is the single definition used for
+     budgets and (Phase 5) embedding. bge truncation measured separately: 0.10–0.14%.
+D4.3 Paragraph chain = per-opinion dynamic programming (+2 per paragraph, +1 inside a quoted run
+     restarting at "1.", −1 per skipped number, max jump 50, ties -> earliest next candidate).
+     Replaced greedy v1 (+3 gap limit), which lost paras 22–198 of 2022_19_1226_1354.
+D4.4 Opinion starts: "1." after a "NAME, J."/"NAME, CJI" line (<= 6 lines above) OR a forward
+     page-author change (names print on alternate pages; 2023_4_680_738 needed the text signal).
+     An opinion must begin with its own "1." (else merged back: 2022_15_104_136). Dropped as
+     noise: a first opinion < 3 paras before an author-line opinion (2022_2_990_1000), and any
+     opinion whose lines are >= 30% dot leaders (INDEX: 2023_7_26_84). Rejected: a paragraph-
+     length TOC rule — it dropped Gavai J.'s 306-para opinion in 2023_1_1_230.
+D4.5 Pattern choice: all patterns scanned; primary wins unless a fallback finds > 2x its
+     paragraphs (2022_5_657_677: 4 vs 22 -> paren). TOC lines are never candidates; footnote-
+     like lines never count for fallbacks (inline footnotes had beaten 187 real paragraphs).
+D4.6 Packing: whole paragraphs, 1-paragraph overlap (dropped if it doesn't fit), never across
+     opinions. Oversized paragraph -> sub-paragraph units -> windows with 50-token overlap that
+     end at sentence breaks; parts keep the paragraph number + split_part.
+D4.7 Headnote -> "preamble" chunks (para None). Long lead-in before paragraph 1 -> "window"
+     chunks (no false "para 1" citation; 2022_15_265_286 unnumbered opinion). Unnumbered docs ->
+     windows.
+D4.8 Metadata: left join on path, raise on duplicate key / missing columns; bench from the PDF
+     page-1 line (98%), parquet `judge` (≈ author) as fallback; judges_agree is a metric only
+     (name variants). Header format exact and tested; year = SCR volume year; dates ISO.
+D4.9 Pipeline: clean -> metadata -> chunk (header before budget); output per variant folder
+     (paragraph / paragraph-noheader / fixed) — deviates from the brief's path; deterministic
+     rebuild + atomic writes; chunker_version + lineage on every record; per-doc failures logged.
+D4.10 `fixed` baseline deliberately naive (whole text, no sentence snapping) — control group.
+D4.11 Known issues: TOC dot leaders inflate WordPiece (collapse dot runs in clean.py later);
+     inline footnotes stay in chunk text; a quoted copy BEFORE the real paragraph wins the tie
+     (boundary shifts, number right); unverified short later opinions (2022_14_1_409 op1 1-3,
+     2023_8_581_802 op1 1-5, 2023_6_655_668 op1 1-2); 2022_6_1_381 para 92 -> 306 parts;
+     preamble chunks ≈ 17% of the index (Phase 6 to measure); bench names need a canonical key
+     before bench filtering (Phase 5).

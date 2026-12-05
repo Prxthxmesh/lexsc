@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from lexsc.ingest.chunk import (
-    MAX_NUMBER_GAP,
+    MAX_NUMBER_JUMP,
     ChunkConfig,
     ChunkResult,
     chunk_document,
@@ -100,6 +100,12 @@ def para_text(clean, para) -> str:
     return clean.text[para.start:para.end]
 
 
+def clean_text_of(lines, scan, i) -> str:
+    """Text of the i-th accepted paragraph of a single-page doc built from `lines`."""
+    clean = make_clean([lines], 0)
+    return para_text(clean, scan.paragraphs[i])
+
+
 # ----------------------------------------------------------------------------- helpers
 
 
@@ -176,7 +182,7 @@ def test_stray_lower_number_stays_inside_current_paragraph():
 
 
 def test_small_number_gap_is_tolerated():
-    assert MAX_NUMBER_GAP >= 2
+    assert MAX_NUMBER_JUMP >= 3
     lines = [p(1, 3), p(2, 3), p(3, 3), "4.The glued number never matches", p(5, 3), p(6, 3)]
     scan = find_paragraphs(make_clean([lines], 0), CFG)
     assert numbers(scan) == [1, 2, 3, 5, 6]
@@ -222,6 +228,53 @@ def test_restart_detected_when_names_only_on_alternate_pages():
     assert [para.opinion_index for para in scan.paragraphs] == [0, 0, 0, 1, 1, 1]
 
 
+def test_author_line_starts_new_opinion_mid_page():
+    # 2023_4_680_738: the concurrence starts on a page whose running header still names
+    # the first judge; the "NAME, J." line above its "1." is the signal.
+    lines = [p(1, 3), p(2, 3), p(3, 3), "Appeal allowed.", "V. RAMASUBRAMANIAN, J.",
+             p(1, 3), p(2, 3), p(3, 3), p(4, 3)]
+    clean = make_clean([lines], 0, authors=["B. V. NAGARATHNA"])
+    scan = find_paragraphs(clean, CFG)
+    assert numbers(scan) == [1, 2, 3, 1, 2, 3, 4]
+    assert [x.opinion_index for x in scan.paragraphs] == [0, 0, 0, 1, 1, 1, 1]
+
+
+def test_signature_and_quote_lines_are_not_author_lines():
+    lines = [p(1, 3), p(2, 3), "....................J.", "(M. R. SHAH)",
+             "per Krishna Iyer, J.:", p(1, 2, "q"), p(2, 2, "q"), p(3, 3)]
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert numbers(scan) == [1, 2, 3]
+    assert scan.n_opinions == 1
+
+
+def test_quoted_jump_does_not_derail_the_chain():
+    # 2022_19_1226_1354: after para 9 a quoted "12.-14." appeared BEFORE real 10, 11;
+    # later 19-21 never matched (glued). Greedy v1 lost every paragraph after 18.
+    quoted = [p(n, 2, "q") for n in (12, 13, 14)]
+    lines = ([p(n, 3) for n in range(1, 10)] + quoted + [p(n, 3) for n in range(10, 19)]
+             + [p(n, 3) for n in range(22, 31)])
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert numbers(scan) == list(range(1, 19)) + list(range(22, 31))
+    para9 = clean_text_of(lines, scan, 8)
+    assert all(q in para9 for q in quoted)
+
+
+def test_stray_high_number_after_last_paragraph_is_ignored():
+    lines = [p(n, 3) for n in range(1, 6)] + ["112. Birth during marriage, conclusive proof"]
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert numbers(scan) == [1, 2, 3, 4, 5]
+
+
+def test_quoted_copy_later_in_paragraph_loses_to_earlier_real_number():
+    # 2023_4_680_738: real 12 (p30) and a quoted "12." (p37) both lead to real 13.
+    lines = [p(n, 3) for n in range(10, 13)] + [p(n, 2, "q") for n in (7, 8, 9, 12)] \
+        + [p(13, 3), p(14, 3)]
+    clean = make_clean([lines], 0)
+    scan = find_paragraphs(clean, CFG)
+    assert numbers(scan) == [10, 11, 12, 13, 14]
+    assert clean.text[scan.paragraphs[2].start:].startswith("12. w")
+
+
 def test_skipped_candidates_are_counted():
     quoted = [p(n, 2, "q") for n in range(1, 4)]
     lines = [p(1, 3), p(2, 3)] + quoted + [p(3, 3), "1. stray", p(4, 3)]
@@ -242,6 +295,137 @@ def test_space_cap_fallback_pattern():
     scan = find_paragraphs(make_clean([lines], 0), CFG)
     assert scan.pattern_index == 2
     assert numbers(scan) == [1, 2, 3]
+
+
+def test_pattern_with_most_paragraphs_wins_over_sparse_primary():
+    # Fixture 2022_5_657_677: three quoted "14." / "17." / "19." lines match the primary
+    # regex, but the judgment's own paragraphs are "(1)" ... "(6)".
+    lines = ["(1) The appeal.", "(2) Facts.", "14. quoted rule one", "(3) More.",
+             "17. quoted rule two", "(4) Held.", "19. quoted rule three", "(5) So.",
+             "(6) Dismissed."]
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert scan.pattern_index == 1
+    assert numbers(scan) == [1, 2, 3, 4, 5, 6]
+
+
+def test_primary_wins_ties():
+    lines = ["1. One.", "(1) quoted a", "2. Two.", "(2) quoted b", "3. Three.",
+             "(3) quoted c"]
+    assert find_paragraphs(make_clean([lines], 0), CFG).pattern_index == 0
+
+
+def test_toc_entries_are_not_paragraphs():
+    # 2023_7_26_84: a table of contents before the author line became "opinion 0".
+    lines = ["Table of Contents*", "1. Introduction.........................3",
+             "2. Facts...............................5", "3. Analysis……………………9",
+             "PAMIDIGHANTAM SRI NARASIMHA, J.", p(1, 3), p(2, 3), p(3, 3)]
+    clean = make_clean([lines], 0)
+    scan = find_paragraphs(clean, CFG)
+    assert numbers(scan) == [1, 2, 3]
+    assert scan.n_opinions == 1
+    assert clean.text[scan.paragraphs[1].start:].startswith("2. w")
+
+
+def test_short_elision_does_not_make_a_toc_line():
+    lines = [p(1, 3), "2. The provision reads: “the Board may ..... decide”", p(3, 3)]
+    assert numbers(find_paragraphs(make_clean([lines], 0), CFG)) == [1, 2, 3]
+
+
+def test_stray_number_before_main_author_line_is_not_an_opinion():
+    # 2022_2_990_1000: one stray "(2)" in the counsel block, then the real judgment.
+    lines = ["2. Ms. X, Adv. for the Appellants.", "The Order of the Court was passed by",
+             "S. ABDUL NAZEER, J.", p(1, 3), p(2, 3), p(3, 3), p(4, 3)]
+    clean = make_clean([lines], 0)
+    scan = find_paragraphs(clean, CFG)
+    assert numbers(scan) == [1, 2, 3, 4]
+    assert scan.n_opinions == 1
+    assert scan.paragraphs[0].start == clean.body_start  # stray stays in the lead-in
+
+
+def test_real_separate_opinion_after_author_line_is_kept():
+    # 2022_19_400_426: "... No costs." / "S. RAVINDRA BHAT, J." / "1. ..."
+    lines = [p(1, 3), p(2, 3), p(3, 3), "No costs.", "S. RAVINDRA BHAT, J.", p(1, 3),
+             p(2, 3)]
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert [x.opinion_index for x in scan.paragraphs] == [0, 0, 0, 1, 1]
+
+
+def test_inline_footnotes_do_not_beat_real_paragraphs():
+    # 2022_6_382_726: footnotes "2 For short, ..." / "3 (2018) 11 SCC 1" numbered
+    # through the whole judgment outnumber the real "N." paragraphs.
+    notes = ["1 For short, 'ED'", "2 (2018) 11 SCC 1", "3 Hereinafter 'the Act'",
+             "4 AIR 1963 SC 151", "5 See paragraph 14", "6 (supra)", "7 Vide Somawanti",
+             "8 [2022] 5 SCR 1", "9 Exhibit P-1"]
+    lines = [p(1, 3), notes[0], notes[1], p(2, 3), *notes[2:6], p(3, 3), *notes[6:]]
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert scan.pattern_index == 0
+    assert numbers(scan) == [1, 2, 3]
+
+
+def test_footnotes_alone_do_not_make_a_space_numbered_doc():
+    # 2022_1_721_727: no real numbering; three footnotes must not become paragraphs.
+    lines = ["ORDER", "Text of the order.", "2 'IPC' for short.",
+             "3 Vide Somawanti v. State: AIR 1963 SC 151", "4 (2010) 2 SCC 114"]
+    assert find_paragraphs(make_clean([lines], 0), CFG).pattern_index is None
+
+
+def test_opinion_must_start_at_its_own_paragraph_one():
+    # 2022_15_104_136: "op1 1-13 | op2 14-20" -- a quoted "1." after an author line
+    # split one opinion; its chain started at 14, so the split is undone.
+    lines = ([p(n, 3) for n in range(1, 14)] + ["B. TWO, J.", "1. quoted rule"]
+             + [p(n, 3) for n in range(14, 21)])
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert numbers(scan) == list(range(1, 21))
+    assert scan.n_opinions == 1
+
+
+def test_index_with_wrapped_dot_leaders_is_not_an_opinion():
+    # 2023_7_26_84: INDEX entries wrap, so the numbered line has no dots but the next
+    # line does: "2. Background of the" / "pay commissions ........ 8".
+    toc = []
+    for n, title in enumerate(["Introduction", "Background", "Issues", "Analysis"], 1):
+        toc += [f"{n}. {title} of the", "pay commissions ........................ 4"]
+    body = [p(n, 30) for n in range(1, 6)]
+    lines = ["INDEX*", *toc, "P. S. NARASIMHA, J.", *body]
+    clean = make_clean([lines], 0)
+    scan = find_paragraphs(clean, CFG)
+    assert numbers(scan) == [1, 2, 3, 4, 5]
+    assert scan.n_opinions == 1
+    assert scan.lead_in_end == clean.text.index("1. w")
+
+
+def test_long_opinion_with_shorter_paragraphs_is_kept():
+    # 2023_1_1_230: Gavai J. 306 paragraphs (avg 859 chars) then Nagarathna J. 24
+    # paragraphs (avg 6,614). Paragraph length must not decide what an opinion is.
+    first = [p(n, 5) for n in range(1, 31)]
+    second = [p(n, 300) for n in range(1, 4)]
+    lines = ["B. R. GAVAI, J.", *first, "NAGARATHNA, J.", *second]
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert numbers(scan) == list(range(1, 31)) + [1, 2, 3]
+    assert scan.n_opinions == 2
+
+
+def test_long_unnumbered_lead_in_becomes_window_chunks():
+    # 2022_15_265_286: an unnumbered opinion precedes the numbered one; it must not be
+    # cited as the next judge's "para 1".
+    unnumbered = [" ".join(["u"] * 30), " ".join(["u"] * 30)]  # 60 tokens > budget 35
+    lines = ["BELA M. TRIVEDI, J.", *unnumbered, "S. RAVINDRA BHAT, J.", p(1, 5), p(2, 5),
+             p(3, 5)]
+    clean = make_clean([lines], 0)
+    result = run(clean)
+    windows = [c for c in result.chunks if c.method == "window"]
+    paras = [c for c in result.chunks if c.method == "paragraph"]
+    assert windows and all("u u" in c.text for c in windows)
+    assert all(c.para_start is None for c in windows)
+    assert paras[0].text.startswith("1. w")
+    assert body_ranges(result) == [(1, 3, None)]
+    assert_invariants(clean, result, HEADER)
+
+
+def test_short_lead_in_stays_in_paragraph_one():
+    clean = seven_paras()  # lead-in "JUDGMENT"
+    first = next(c for c in run(clean).chunks if c.method == "paragraph")
+    assert first.text.startswith("JUDGMENT\n1. ")
 
 
 def test_too_few_numbered_paragraphs_means_unnumbered():
@@ -283,6 +467,20 @@ def test_split_respects_range_and_trims_whitespace():
     assert split_by_tokens(text, start, end, budget=10, count_tokens=wc) == [
         (text.index("cc"), text.index("ee") + 2)
     ]
+
+
+def test_split_snaps_to_sentence_breaks():
+    text = "a b c. d e f g h. i j"
+    spans = split_by_tokens(text, 0, len(text), budget=6, count_tokens=wc,
+                            snap_to_sentences=True)
+    assert [text[s:e] for s, e in spans] == ["a b c.", "d e f g h.", "i j"]
+
+
+def test_split_does_not_snap_at_abbreviations_or_initials():
+    text = "Ram v. Shyam No. 5 M. R. Shah held x y z"
+    spans = split_by_tokens(text, 0, len(text), budget=8, count_tokens=wc,
+                            snap_to_sentences=True)
+    assert text[spans[0][0]:spans[0][1]] == "Ram v. Shyam No. 5 M. R. Shah"
 
 
 def test_split_empty_and_whitespace_ranges():
@@ -367,7 +565,7 @@ def test_overlap_dropped_when_it_does_not_fit():
     assert_invariants(clean, result, HEADER)
 
 
-def test_oversized_paragraph_is_hard_split_without_overlap():
+def test_oversized_paragraph_is_split_with_overlap_and_no_outside_overlap():
     clean = make_clean([[p(1, 9), p(2, 79), p(3, 9), p(4, 9)]], 0)  # 10, 80, 10, 10
     result = run(clean)
     assert body_ranges(result) == [
@@ -378,7 +576,22 @@ def test_oversized_paragraph_is_hard_split_without_overlap():
         (3, 4, None),  # no overlap out of the split paragraph
     ]
     parts = [c for c in result.chunks if c.split_part]
-    assert " ".join(c.text for c in parts).split() == p(2, 79).split()
+    para2 = clean.text.index("2. ")
+    assert parts[0].char_start == para2
+    assert parts[-1].char_end == para2 + len(p(2, 79))
+    for a, b in zip(parts, parts[1:], strict=False):
+        assert b.char_start < a.char_end  # windows overlap (fixed_overlap_tokens = 5)
+    assert_invariants(clean, result, HEADER)
+
+
+def test_oversized_paragraph_splits_at_sub_paragraphs_first():
+    lines = [p(1, 5), "2. Facts in a nutshell:", "2.1 " + "a " * 19, "2.2 " + "b " * 19,
+             "2.3 " + "c " * 19, p(3, 5)]  # sub-paragraphs: 20 tokens each
+    clean = make_clean([[x.strip() for x in lines]], 0)
+    result = run(clean)
+    parts = [c for c in result.chunks if c.split_part]
+    assert [c.text.split()[0] for c in parts] == ["2.", "2.2", "2.3"]
+    assert all(c.para_start == c.para_end == 2 for c in parts)
     assert_invariants(clean, result, HEADER)
 
 

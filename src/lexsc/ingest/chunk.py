@@ -17,7 +17,7 @@ import re
 import uuid
 from bisect import bisect_right
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 
 from lexsc.ingest.clean import CleanResult
@@ -27,13 +27,49 @@ from lexsc.ingest.clean import CleanResult
 # Tests:    lambda s: len(s.split())  (exact, additive, no downloads).
 CountTokens = Callable[[str], int]
 
-# A paragraph chain may skip numbers (e.g. "4.The" glued in the source, so 4 never
-# matches the regex). Next accepted number must be in (last, last + MAX_NUMBER_GAP].
-MAX_NUMBER_GAP = 3
+# Paragraph chain scoring (see _best_chain). Integers keep tie-breaking exact.
+PARA_GAIN = 2  # an accepted paragraph number
+QUOTED_GAIN = 1  # a candidate inside a quoted run that restarted at "1."
+GAP_COST = 1  # per skipped number ("4.The" glued in the source never matches)
+MAX_NUMBER_JUMP = 50  # larger jumps are never paragraph steps ("36." -> "112.")
+
+# A line naming the opinion's author right before its "1.": "SANJAY KAROL, J." /
+# "DR. DHANANJAYA Y CHANDRACHUD, CJI". Signature lines ("....J.", "(M. R. SHAH)") and
+# quotes ("per Krishna Iyer, J.:") don't match.
+AUTHOR_LINE = re.compile(r"^[A-Z][A-Z .'’-]{2,60},\s*(?:J|CJI)\.?$")
+OPINION_LOOKBACK_LINES = 6
+
+# Table-of-contents entry ("8. Consequential Directions..........50"): never a paragraph.
+# Long leaders only: a real paragraph's first line may hold a short elision ("....").
+TOC_LINE = re.compile(r"(?:\.\s?){8,}|…{3,}")
+
+# Inline footnotes left by clean.py (D3.11) look like space-numbered paragraphs
+# ("2 For short, 'GPMC Act'", "3 (2018) 11 SCC 1") and number 1, 2, 3... through the
+# whole judgment. Applied to FALLBACK patterns only (the primary "N." never matches them).
+FOOTNOTE_TEXT = re.compile(
+    r"(?i)\bfor short\b|\bhereinafter\b|\(supra\)"
+    r"|^\s*(?:see|vide|cf\.|air|exhibit)\b|^\s*[(\[](?:18|19|20)\d\d[)\]]"
+)
+
+# A fallback pattern replaces a qualifying primary only if the primary found at most
+# this fraction of the fallback's paragraph count (2022_5_657_677: 4 vs 22 -> paren).
+PRIMARY_MIN_SHARE = 0.5
+
+# In a multi-opinion doc, an "opinion" whose non-empty lines are at least this fraction
+# dot-leader TOC lines is an INDEX, not an opinion.
+TOC_LINE_FRACTION = 0.3
+
+# Sub-paragraph line ("2.1 That ...", "35.2. The ...") = preferred split point inside an
+# oversized paragraph. Sentence-ish break = a word ending in . ; : that is not one of
+# these abbreviations or an initial ("M.", "S.").
+SUB_PARA = re.compile(r"^\d{1,3}\.\d{1,2}\.?\s")
+_ABBREVIATIONS = {"v.", "vs.", "no.", "nos.", "rs.", "mr.", "mrs.", "ms.", "dr.", "ltd.",
+                  "co.", "art.", "arts.", "sec.", "s.", "ss.", "viz.", "i.e.", "e.g.",
+                  "cl.", "para.", "paras.", "anr.", "ors.", "hon'ble.", "smt.", "sh.", "u/s."}
 
 # Bump when chunk boundaries change for the same input; the pipeline writes it into
 # every record so stale chunk files / index points can be detected.
-CHUNKER_VERSION = 1
+CHUNKER_VERSION = 2
 
 STRATEGIES = ("paragraph", "fixed")
 
@@ -100,6 +136,7 @@ class ParagraphScan:
     paragraphs: tuple[Paragraph, ...]
     pattern_index: int | None  # 0 = primary, 1.. = fallbacks[i-1], None = unnumbered
     n_skipped: int = 0  # regex matches NOT accepted (quotes, strays): a quality signal
+    lead_in_end: int = 0  # offset of paragraph 1's own numbered line (lead-in = before it)
 
     @property
     def n_opinions(self) -> int:
@@ -181,6 +218,16 @@ def _trim(text: str, start: int, end: int) -> tuple[int, int]:
 # ------------------------------------------------------------------ paragraph detection
 
 
+@dataclass(frozen=True)
+class _Candidate:
+    """A body line matching the paragraph regex (not yet known to be a paragraph)."""
+
+    offset: int  # absolute offset of the line in clean.text
+    number: int
+    author: str | None  # effective running-header author of its page
+    after_author_line: bool  # a "NAME, J." line sits just above it (opinion-start signal)
+
+
 def _body_lines(text: str, body_start: int) -> Iterator[tuple[int, str]]:
     """Yield (absolute offset, line) for every line of the body."""
     pos = body_start
@@ -189,61 +236,201 @@ def _body_lines(text: str, body_start: int) -> Iterator[tuple[int, str]]:
         pos += len(line) + 1  # +1 for the "\n" consumed by split
 
 
-def _accept_chain(
-    candidates: Sequence[tuple[int, int, str | None]],
-) -> list[tuple[int, int, int]]:
-    """Pick the judgment's own paragraphs out of regex candidates (offset, number, author).
+def _candidates(clean: CleanResult, pattern: re.Pattern[str],
+                lines: Sequence[tuple[int, str]], authors: Sequence[str | None],
+                *, is_fallback: bool) -> list[_Candidate]:
+    out: list[_Candidate] = []
+    prev_line = -1  # line index of the previous candidate
+    for idx, (offset, line) in enumerate(lines):
+        match = pattern.match(line)
+        if not match or TOC_LINE.search(line):
+            continue
+        if is_fallback and FOOTNOTE_TEXT.search(line[match.end(1):]):
+            continue
+        page = page_of(offset, clean.page_offsets)
+        # Look back at most OPINION_LOOKBACK_LINES, never past the previous candidate.
+        window = lines[max(prev_line + 1, idx - OPINION_LOOKBACK_LINES):idx]
+        out.append(_Candidate(
+            offset=offset,
+            number=int(match.group(1)),
+            author=authors[page - 1] if page <= len(authors) else None,
+            after_author_line=any(AUTHOR_LINE.match(text) for _, text in window),
+        ))
+        prev_line = idx
+    return out
 
-    Returns accepted (offset, number, opinion_index). One left-to-right pass with a tiny
-    state machine; the only extra state is `quote_last`, which is set while we are inside
-    a quoted numbered run so the run can be skipped as a block (rule R6).
+
+def _split_opinions(cands: Sequence[_Candidate]) -> list[list[_Candidate]]:
+    """Cut the candidate list where a new opinion starts.
+
+    A "1." starts a new opinion (R5) if a "NAME, J." / "NAME, CJI" line sits just above
+    it, or if its effective page author differs from the current opinion's. The text
+    signal catches opinions that start mid-page under the previous judge's running
+    header (2023_4_680_738); the page signal catches layouts without an author line.
     """
-    accepted: list[tuple[int, int, int]] = []
-    last: int | None = None  # last accepted number in the current opinion
-    opinion = 0
-    opinion_author: str | None = None  # effective author of the opinion's first paragraph
-    quote_last: int | None = None  # last number seen inside a quoted run
+    segments: list[list[_Candidate]] = []
+    author: str | None = None
+    for c in cands:
+        starts_opinion = c.number == 1 and (
+            c.after_author_line
+            or (c.author is not None and author is not None and c.author != author)
+        )
+        if not segments or (starts_opinion and segments[-1]):
+            segments.append([])
+            author = c.author
+        if author is None:  # first known author of this opinion
+            author = c.author
+        segments[-1].append(c)
+    return segments
 
-    for offset, number, author in candidates:
-        if quote_last is not None:
-            if number == quote_last + 1:  # the quote continues: 1, 2, 3, ...
-                quote_last = number
-                continue
-            quote_last = None  # quote ended; judge this candidate normally below
 
-        if last is None:  # R2: the chain may start at any number
-            accepted.append((offset, number, opinion))
-            last, opinion_author = number, author
-        elif last < number <= last + MAX_NUMBER_GAP:  # R3: normal step (small gaps ok)
-            accepted.append((offset, number, opinion))
-            last = number
-        elif number == 1:
-            if author is not None and opinion_author is not None and author != opinion_author:
-                opinion += 1  # R5: different judge -> separate opinion restarts numbering
-                accepted.append((offset, number, opinion))
-                last, opinion_author = 1, author
-            else:
-                quote_last = 1  # R6: same/unknown judge -> a quoted list starts here
-        # else R4: stray number (e.g. "2. as stated above") -> stays inside current para
-    return accepted
+def _quoted_flags(segment: Sequence[_Candidate]) -> list[bool]:
+    """R6: inside one opinion, a later "1." begins a quoted run (1, 2, 3, ...).
+    Run members are not forbidden, only scored lower by _best_chain."""
+    flags = [False] * len(segment)
+    run_last: int | None = None
+    for i, c in enumerate(segment):
+        if i > 0 and c.number == 1:
+            run_last, flags[i] = 1, True
+        elif run_last is not None and c.number == run_last + 1:
+            run_last, flags[i] = c.number, True
+        else:
+            run_last = None
+    return flags
+
+
+def _best_chain(segment: Sequence[_Candidate]) -> list[int]:
+    """Indices of the highest-scoring increasing chain (dynamic programming).
+
+    score = PARA_GAIN per accepted candidate (QUOTED_GAIN inside a quoted run)
+            - GAP_COST per skipped number;  steps may jump at most MAX_NUMBER_JUMP.
+    Ties: the EARLIEST next candidate wins (a quoted copy usually comes later, inside
+    the paragraph it is quoted in), and the earliest best start wins.
+
+    best[i] = best score of a chain STARTING at i, computed right to left, so each
+    decision sees the whole future: one wrong early choice can't strand the rest.
+    """
+    quoted = _quoted_flags(segment)
+    positions: dict[int, list[int]] = {}
+    for i, c in enumerate(segment):
+        positions.setdefault(c.number, []).append(i)  # ascending indices
+
+    best = [0] * len(segment)
+    nxt: list[int | None] = [None] * len(segment)
+    for i in range(len(segment) - 1, -1, -1):
+        number = segment[i].number
+        tail, tail_k = 0, None
+        for jump in range(1, MAX_NUMBER_JUMP + 1):
+            later = positions.get(number + jump, ())
+            for k in later[bisect_right(later, i):]:  # only candidates after i
+                score = best[k] - (jump - 1) * GAP_COST
+                if score > tail or (score == tail and tail_k is not None and k < tail_k):
+                    tail, tail_k = score, k
+        best[i] = (QUOTED_GAIN if quoted[i] else PARA_GAIN) + tail
+        nxt[i] = tail_k
+
+    chain: list[int] = []
+    i: int | None = max(range(len(segment)), key=lambda x: (best[x], -x), default=None)
+    while i is not None:
+        chain.append(i)
+        i = nxt[i]
+    return chain
+
+
+Accepted = list[tuple[int, int, int]]  # (offset, number, opinion_index)
+
+
+def _scan_pattern(clean: CleanResult, pattern: re.Pattern[str],
+                  lines: Sequence[tuple[int, str]], authors: Sequence[str | None],
+                  cfg: ChunkConfig, *, is_fallback: bool) -> tuple[Accepted, int]:
+    """Best paragraph chain for ONE pattern -> (accepted, n_skipped candidates)."""
+    cands = _candidates(clean, pattern, lines, authors, is_fallback=is_fallback)
+    segments = _merge_false_opinions(_split_opinions(cands))
+    chains = [[segment[i] for i in _best_chain(segment)] for segment in segments]
+    chains = _drop_noise_opinions(chains, segments, clean.text, cfg.min_numbered_paras)
+    accepted: Accepted = [(c.offset, c.number, opinion)
+                          for opinion, chain in enumerate(chains) for c in chain]
+    return accepted, len(cands) - len(accepted)
+
+
+def _merge_false_opinions(segments: list[list[_Candidate]]) -> list[list[_Candidate]]:
+    """An opinion must start at its own "1.". If the best chain of segment k does NOT
+    begin with the "1." that opened it, that "1." was a quote: merge segment k back into
+    k-1 (2022_15_104_136 "op1 1-13 | op2 14-20" is one opinion numbered 1-20)."""
+    k = 1
+    while k < len(segments):
+        chain = _best_chain(segments[k])
+        if chain and chain[0] == 0:
+            k += 1
+        else:
+            segments[k - 1] = segments[k - 1] + segments[k]
+            del segments[k]  # re-check the merged segment's successor at the same k
+    return segments
+
+
+def _drop_noise_opinions(chains: list[list[_Candidate]], segments: list[list[_Candidate]],
+                         text: str, min_paras: int) -> list[list[_Candidate]]:
+    """Remove opinions that are lead-in noise or a table of contents (multi-opinion only).
+
+    - First opinion with < min_paras paragraphs, followed by an opinion that starts at a
+      "NAME, J." line: a stray number in the counsel block (2022_2_990_1000) or quoted
+      lines of an unnumbered opinion (2022_15_265_286).
+    - Any opinion whose span is mostly dot-leader lines (>= TOC_LINE_FRACTION): an
+      INDEX whose entries wrap, "2. Background of the" / "........ 8" (2023_7_26_84).
+      (Paragraph LENGTH is not a usable signal: 2023_1_1_230 has a 306-paragraph
+      opinion averaging 859 chars next to one averaging 6,614.)
+    Dropped lines become lead-in / tail text; they are never cited as paragraphs.
+    """
+    if len(chains) < 2:
+        return chains
+    ends = [seg[0].offset for seg in segments[1:]] + [len(text)]
+    keep = []
+    for k, chain in enumerate(chains):
+        if not chain:
+            continue
+        lead_noise = (k == 0 and len(chain) < min_paras and segments[1][0].after_author_line)
+        lines = [ln for ln in text[chain[0].offset:ends[k]].split("\n") if ln.strip()]
+        toc_lines = sum(bool(TOC_LINE.search(ln)) for ln in lines)
+        toc_like = toc_lines >= TOC_LINE_FRACTION * max(len(lines), 1)
+        if not (lead_noise or toc_like):
+            keep.append(chain)
+    return keep or [max(chains, key=len)]
+
+
+def _choose_pattern(results: Sequence[tuple[Accepted, int]], min_paras: int) -> int | None:
+    """Index of the winning pattern (0 = primary), or None if none qualifies.
+
+    The primary wins whenever it qualifies, unless a fallback finds more than
+    1 / PRIMARY_MIN_SHARE times as many paragraphs (a sparse primary chain of quoted
+    lines vs real "(1)", "(2)" paragraphs). Among fallbacks, the most paragraphs wins.
+    """
+    counts = [len(accepted) for accepted, _ in results]
+    fallbacks = [i for i in range(1, len(counts)) if counts[i] >= min_paras]
+    best_fallback = max(fallbacks, key=lambda i: (counts[i], -i), default=None)
+    if counts[0] >= min_paras and (
+        best_fallback is None or counts[0] > PRIMARY_MIN_SHARE * counts[best_fallback]
+    ):
+        return 0
+    return best_fallback
 
 
 def find_paragraphs(clean: CleanResult, cfg: ChunkConfig) -> ParagraphScan:
     """Detect the judgment's own numbered paragraphs in the BODY (text[body_start:]).
 
-    Patterns: cfg.paragraph, then each fallback in order. The first pattern whose
-    accepted chain has >= cfg.min_numbered_paras paragraphs wins. None qualifies ->
-    ParagraphScan((), None).
+    Patterns: cfg.paragraph and every fallback are all tried (_choose_pattern): the
+    primary wins if it qualifies and isn't dwarfed by a fallback; otherwise the
+    fallback with the most paragraphs. None qualifies -> ParagraphScan((), None).
+    TOC entries are never candidates; footnote-like lines never count for fallbacks.
 
-    Chain rules:
+    Rules:
       R1  Headnote lines (before body_start) are never candidates.
-      R2  The chain may start at any number (some docs start at 2, 5, ...).
-      R3  Next accepted number n satisfies last < n <= last + MAX_NUMBER_GAP.
-      R4  A stray lower/equal number (not "1") stays inside the current paragraph.
-      R5  A "1." whose effective author (effective_authors) differs from the current
-          opinion's starts a new opinion: accepted, opinion_index += 1.
-      R6  A "1." without a known author change starts a quotation; the quoted run
-          (1, 2, 3, ...) is skipped and the outer chain resumes at its own next number.
+      R2  A chain may start at any number (some docs start at 2, 5, ...).
+      R3  Numbers increase; skipped numbers cost score (glued "19.The" never matches),
+          jumps > MAX_NUMBER_JUMP are impossible (a stray "112." can't join).
+      R4  Strays / quoted copies lose to the real sequence (global best chain).
+      R5  A "1." after a "NAME, J." line, or under a new page author, starts a new
+          opinion; chunks never cross opinions.
+      R6  Other restarts at "1." are quoted runs: scored lower, normally skipped.
       R7  First paragraph starts at body_start; each ends where the next one starts;
           the last ends at len(clean.text).
     """
@@ -252,30 +439,32 @@ def find_paragraphs(clean: CleanResult, cfg: ChunkConfig) -> ParagraphScan:
     lines = list(_body_lines(text, clean.body_start))  # R1: body only
     patterns = (cfg.paragraph, *cfg.paragraph_fallbacks)
 
-    for pattern_index, pattern in enumerate(patterns):
-        candidates = []
-        for offset, line in lines:
-            match = pattern.match(line)
-            if match:
-                page = page_of(offset, clean.page_offsets)
-                author = authors[page - 1] if page <= len(authors) else None
-                candidates.append((offset, int(match.group(1)), author))
-
-        accepted = _accept_chain(candidates)
-        if len(accepted) < cfg.min_numbered_paras:
-            continue  # try the next (fallback) pattern
-
-        paragraphs = []
-        for i, (offset, number, opinion) in enumerate(accepted):
-            start = clean.body_start if i == 0 else offset  # R7: lead-in joins para 1
-            end = accepted[i + 1][0] if i + 1 < len(accepted) else len(text)
-            paragraphs.append(Paragraph(number, start, end, opinion))
-        return ParagraphScan(tuple(paragraphs), pattern_index, len(candidates) - len(accepted))
-
-    return ParagraphScan((), None)
+    results = [_scan_pattern(clean, pattern, lines, authors, cfg, is_fallback=i > 0)
+               for i, pattern in enumerate(patterns)]
+    best = _choose_pattern(results, cfg.min_numbered_paras)
+    if best is None:
+        return ParagraphScan((), None)
+    pattern_index = best
+    accepted, n_skipped = results[best]
+    paragraphs = []
+    for i, (offset, number, opinion) in enumerate(accepted):
+        start = clean.body_start if i == 0 else offset  # R7: lead-in joins para 1
+        end = accepted[i + 1][0] if i + 1 < len(accepted) else len(text)
+        paragraphs.append(Paragraph(number, start, end, opinion))
+    return ParagraphScan(tuple(paragraphs), pattern_index, n_skipped, accepted[0][0])
 
 
 # ----------------------------------------------------------------------- token windows
+
+
+def _is_break(word: str) -> bool:
+    """Does `word` end a sentence-ish unit? "held." / "follows:" yes; "v." / "No." / "M."
+    (initial) / "2.1" (sub-paragraph number) no."""
+    if word[-1] not in ".;:":
+        return False
+    is_abbreviation = word.lower() in _ABBREVIATIONS
+    is_initial_or_number = re.fullmatch(r"(?:[A-Z]\.)+|\d+(?:\.\d+)*\.?", word)
+    return not (is_abbreviation or is_initial_or_number)
 
 
 def split_by_tokens(
@@ -286,13 +475,16 @@ def split_by_tokens(
     budget: int,
     count_tokens: CountTokens,
     overlap_tokens: int = 0,
+    snap_to_sentences: bool = False,
 ) -> list[tuple[int, int]]:
     """Split text[start:end] into greedy windows at WHITESPACE boundaries.
 
     Returns absolute (char_start, char_end) spans that start at a word and end at a word
     end, each with count_tokens(span) <= budget (a single word over budget is emitted
     alone). With overlap_tokens > 0 the next window starts at the earliest word whose
-    tail up to the previous window's end fits in overlap_tokens.
+    tail up to the previous window's end fits in overlap_tokens. With snap_to_sentences,
+    a window ends at the last sentence-ish break (_is_break) in its second half, if any,
+    so a cut rarely lands mid-sentence.
 
     Binary search keeps tokenizer calls at ~log2(words) per window instead of one call
     per word: token count only grows as words are added, so "fits" is monotonic.
@@ -315,6 +507,11 @@ def split_by_tokens(
             else:
                 hi = mid - 1
         j = lo
+        if snap_to_sentences and j < n - 1:
+            for k in range(j, i + (j - i) // 2 - 1, -1):  # second half only
+                if _is_break(text[words[k][0]:words[k][1]]):
+                    j = k
+                    break
         spans.append((words[i][0], words[j][1]))
         if j == n - 1:
             break  # reached the end: no trailing overlap-only window
@@ -383,6 +580,49 @@ def _body_budget(header: str, target: int, count_tokens: CountTokens) -> int:
     return budget
 
 
+def _pack(spans: Sequence[tuple[int, int]], fits: Callable[[int, int], bool],
+          overlap_n: int) -> list[tuple[int, int]]:
+    """Greedy packing of consecutive spans into (first, last) index ranges.
+
+    Each range starts with up to `overlap_n` spans of the previous range (dropped from
+    the front until they fit together with the first NEW span), then grows while the
+    whole range fits. A span that alone doesn't fit comes back as (i, i): the caller
+    splits it, and no overlap flows into or out of it.
+    """
+    groups: list[tuple[int, int]] = []
+    previous: tuple[int, int] | None = None
+    i = 0
+    while i < len(spans):
+        if not fits(*spans[i]):
+            groups.append((i, i))
+            previous = None
+            i += 1
+            continue
+        first = i
+        if previous is not None and overlap_n > 0:
+            first = max(previous[0], previous[1] - overlap_n + 1)
+            while first < i and not fits(spans[first][0], spans[i][1]):
+                first += 1
+        j = i + 1
+        while j < len(spans) and fits(spans[first][0], spans[j][1]):
+            j += 1
+        groups.append((first, j - 1))
+        previous = (first, j - 1)
+        i = j  # always > i: every range has at least one new span
+    return groups
+
+
+def _sub_units(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Cut one paragraph span at sub-paragraph lines ("2.1 ...", "35.2. ...")."""
+    cuts = [start]
+    pos = start
+    for line in text[start:end].split("\n"):
+        if pos > start and SUB_PARA.match(line):
+            cuts.append(pos)
+        pos += len(line) + 1
+    return [(a, b) for a, b in zip(cuts, [*cuts[1:], end], strict=True)]
+
+
 def chunk_paragraphs(
     doc_id: str,
     clean: CleanResult,
@@ -397,64 +637,69 @@ def chunk_paragraphs(
     budget = _body_budget(header, cfg.target_tokens, count_tokens)
     out = _Builder(doc_id, clean, header, "paragraph", count_tokens)
 
-    def windows(start: int, end: int, overlap: int) -> list[tuple[int, int]]:
+    def windows(start: int, end: int) -> list[tuple[int, int]]:
         return split_by_tokens(text, start, end, budget=budget, count_tokens=count_tokens,
-                               overlap_tokens=overlap)
+                               overlap_tokens=cfg.fixed_overlap_tokens,
+                               snap_to_sentences=True)
 
     def fits(start: int, end: int) -> bool:  # count the TRIMMED text, as Chunk stores it
         return count_tokens(text[start:end].strip()) <= budget
 
     # 1. Headnote -> labelled preamble chunks (useful context, but not citable paras).
-    for s, e in windows(0, clean.body_start, cfg.fixed_overlap_tokens):
+    for s, e in windows(0, clean.body_start):
         out.add("preamble", s, e)
 
     scan = find_paragraphs(clean, cfg)
 
-    # 2a. Unnumbered judgment (short orders): plain token windows over the body.
+    # 2a. Unnumbered judgment (short orders): token windows over the body.
     if scan.pattern_index is None:
-        for s, e in windows(clean.body_start, len(text), cfg.fixed_overlap_tokens):
+        for s, e in windows(clean.body_start, len(text)):
             out.add("window", s, e)
         return ChunkResult(tuple(out.chunks), scan)
 
-    # 2b. Numbered judgment: greedy packing of whole paragraphs, one opinion at a time,
-    #     so a chunk never mixes two judges' paragraph numbering.
-    for opinion, group_iter in groupby(scan.paragraphs, key=lambda p: p.opinion_index):
-        group = list(group_iter)
-        previous: list[Paragraph] = []  # paragraphs of the previous chunk (overlap source)
-        i = 0
-        while i < len(group):
-            para = group[i]
+    # 2b. Lead-in (body text before paragraph 1's own line). Short ("JUDGMENT / NAME, J. /
+    #     Leave granted.") -> stays in paragraph 1. Too long for one chunk (an unnumbered
+    #     opinion, 2022_15_265_286) -> window chunks with NO paragraph number, so it is
+    #     never cited as someone else's "para 1".
+    paragraphs = list(scan.paragraphs)
+    if not fits(clean.body_start, scan.lead_in_end):
+        for s, e in windows(clean.body_start, scan.lead_in_end):
+            out.add("window", s, e)
+        paragraphs[0] = replace(paragraphs[0], start=scan.lead_in_end)
 
-            if not fits(para.start, para.end):  # oversized: hard-split, no overlap
-                spans = split_by_tokens(text, para.start, para.end, budget=budget,
-                                        count_tokens=count_tokens)
-                for part, (s, e) in enumerate(spans, start=1):
-                    out.add("paragraph", s, e, para_start=para.number, para_end=para.number,
-                            opinion_index=opinion, split_part=part)
-                previous = []
-                i += 1
-                continue
-
-            # Overlap: last N paragraphs of the previous chunk, dropped from the front
-            # until overlap + the first NEW paragraph fits.
-            n_overlap = cfg.overlap_paragraphs
-            overlap = previous[-n_overlap:] if n_overlap > 0 else []
-            while overlap and not fits(overlap[0].start, para.end):
-                overlap = overlap[1:]
-
-            members = [*overlap, para]
-            j = i + 1
-            while j < len(group) and fits(members[0].start, group[j].end):
-                members.append(group[j])
-                j += 1
-
-            out.add("paragraph", members[0].start, members[-1].end,
-                    para_start=members[0].number, para_end=members[-1].number,
-                    opinion_index=opinion)
-            previous = members
-            i = j  # always > i: every chunk has at least one new paragraph
+    # 2c. Numbered judgment: pack whole paragraphs, one opinion at a time, so a chunk
+    #     never mixes two judges' paragraph numbering.
+    for opinion, group_iter in groupby(paragraphs, key=lambda p: p.opinion_index):
+        paras = list(group_iter)
+        spans = [(p.start, p.end) for p in paras]
+        for first, last in _pack(spans, fits, cfg.overlap_paragraphs):
+            if first == last and not fits(*spans[first]):
+                _split_paragraph(out, paras[first], opinion, cfg, fits, windows)
+            else:
+                out.add("paragraph", spans[first][0], spans[last][1],
+                        para_start=paras[first].number, para_end=paras[last].number,
+                        opinion_index=opinion)
 
     return ChunkResult(tuple(out.chunks), scan)
+
+
+def _split_paragraph(out: _Builder, para: Paragraph, opinion: int, cfg: ChunkConfig,
+                     fits: Callable[[int, int], bool],
+                     windows: Callable[[int, int], list[tuple[int, int]]]) -> None:
+    """One paragraph over budget -> parts 1..k with the same paragraph number.
+    First choice: whole sub-paragraphs ("2.1", "2.2", ...) packed like paragraphs.
+    A sub-unit still too long -> overlapping windows ending at sentence breaks."""
+    units = _sub_units(out.clean.text, para.start, para.end)
+    part = 0
+    for first, last in _pack(units, fits, cfg.overlap_paragraphs):
+        if first == last and not fits(*units[first]):
+            pieces = windows(*units[first])
+        else:
+            pieces = [(units[first][0], units[last][1])]
+        for s, e in pieces:
+            part += 1
+            out.add("paragraph", s, e, para_start=para.number, para_end=para.number,
+                    opinion_index=opinion, split_part=part)
 
 
 def chunk_fixed(

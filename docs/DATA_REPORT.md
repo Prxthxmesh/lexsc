@@ -271,3 +271,14 @@ false-positive sources are:
   line-end hyphens kept 8,955 / dropped 299.
 - Pages empty after cleaning: 288 in 45 docs (image-only pages). Non-empty near-empty pages (28)
   reviewed by hand: table/annexure headings, sign-offs, body text
+
+## Chunking (Phase 4, chunker v2)
+| variant | 2022 chunks | 2023 chunks | avg / p95 tokens | bge truncation |
+|---|---|---|---|---|
+| paragraph | 52,092 | 44,645 | 325 / 398 | 0.10% / 0.14% |
+| paragraph-noheader | 43,063 | 36,873 | 307 / 398 | 0.10% / 0.15% |
+| fixed | 41,751 | 35,573 | 396 / 400 | 0.17% / 0.25% |
+
+Docs by paragraph pattern: primary 998/846, paren 12/4, space_cap 2/1, unnumbered 5/3
+(99.51% / 99.65% paragraph-chunked). Multi-opinion docs: 6 / 20. Metadata match 100%;
+no_pdf rows 2023_10_160_288, 2023_3_30_compressed; bench from PDF line 998/1017, 841/854.
