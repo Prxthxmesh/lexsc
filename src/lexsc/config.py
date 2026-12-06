@@ -116,6 +116,7 @@ class DataSettings(_Section):
     raw_dir: Path
     extracted_dir: Path
     chunks_dir: Path
+    embeddings_dir: Path  # dense-vector cache written by index.py (portable .npz files)
 
     # --- Data facts confirmed in Phase 2 (evidence: docs/DATA_REPORT.md) ---------
     # They were `str | None = None` until confirmed. Now they're required: a config
@@ -212,31 +213,79 @@ class ChunkingSettings(_Section):
 
 class EmbeddingSettings(_Section):
     dense_model: str
-    dense_dim: PositiveInt
+    dense_dim: PositiveInt  # embed.py compares it with the model's real output size
     sparse_model: str
     batch_size: PositiveInt
+    # ONNX Runtime intra-op threads; None => onnxruntime decides (usually all cores).
+    threads: PositiveInt | None = None
+    # fastembed data parallelism: None = one process, 0 = one worker per core, N = N workers.
+    # 0 is a real value here, so the type is NonNegativeInt, not PositiveInt.
+    parallel: NonNegativeInt | None = None
+    # Run the dense model on an NVIDIA GPU (needs fastembed-gpu). Off locally; the Kaggle
+    # run sets LEXSC_EMBEDDING__CUDA=true. BM25 is CPU tokenisation, so it ignores this.
+    cuda: bool = False
     cache_dir: Path
     query_instruction: str = ""  # "" disables it (ablation)
 
 
+# Chunk variants written by pipeline.py (data/processed/chunks/<variant>/). One Qdrant
+# collection per variant: each has its own BM25 IDF statistics and its own ablation arm.
+ChunkVariant = Literal["paragraph", "paragraph-noheader", "fixed"]
+
+
 class QdrantSettings(_Section):
     url: str | None = None  # None => local embedded mode at `path`
-    api_key: SecretStr | None = None
+    api_key: SecretStr | None = None  # env only: LEXSC_QDRANT__API_KEY (never in YAML)
     path: Path
-    collection: str
-    dense_vector_name: str
-    sparse_vector_name: str
+    timeout_s: PositiveInt  # qdrant-client takes an int number of seconds
+    # Qdrant collection names allow more characters, but restricting them to [A-Za-z0-9_]
+    # keeps names safe in URLs, file paths and shell commands.
+    collection_prefix: str = Field(pattern=r"^[A-Za-z0-9_]+$")
+    variant: ChunkVariant
+    dense_vector_name: str = Field(min_length=1)
+    sparse_vector_name: str = Field(min_length=1)
     upsert_batch_size: PositiveInt
+
+    @model_validator(mode="after")
+    def _distinct_vector_names(self) -> Self:
+        # Both vectors live on the same point under these names; equal names would make
+        # Qdrant reject the collection, so fail here with a clearer message.
+        if self.dense_vector_name == self.sparse_vector_name:
+            raise ValueError("dense_vector_name and sparse_vector_name must differ")
+        return self
 
     @property
     def use_server(self) -> bool:
         return self.url is not None
 
+    def collection_for(self, variant: str) -> str:
+        """'paragraph-noheader' -> 'lexsc_judgments_paragraph_noheader'.
+
+        Takes any variant (not just self.variant) so search_demo/eval can compare arms.
+        """
+        return f"{self.collection_prefix}_{variant.replace('-', '_')}"
+
+    @property
+    def collection_name(self) -> str:
+        """The collection this process indexes into / searches."""
+        return self.collection_for(self.variant)
+
 
 class RetrievalSettings(_Section):
     mode: Literal["dense_only", "sparse_only", "hybrid"]
-    prefetch_limit: PositiveInt
-    top_k: PositiveInt
+    prefetch_limit: PositiveInt  # per-branch candidates in hybrid mode
+    top_k: PositiveInt  # candidates handed to the reranker
+
+    @model_validator(mode="after")
+    def _top_k_fits_prefetch(self) -> Self:
+        # In hybrid mode RRF can only rank what the prefetches returned. If dense and
+        # sparse agree completely, the fused list has just prefetch_limit unique points, so
+        # top_k > prefetch_limit could not be guaranteed. (Task P0, now built in.)
+        if self.top_k > self.prefetch_limit:
+            raise ValueError(
+                f"top_k ({self.top_k}) must be <= prefetch_limit ({self.prefetch_limit})"
+            )
+        return self
 
 
 class RerankSettings(_Section):
@@ -245,11 +294,14 @@ class RerankSettings(_Section):
     top_n: PositiveInt
     batch_size: PositiveInt
     max_length: PositiveInt
+    include_header: bool  # score "header\n\ntext" like the embedder does (ablation)
 
 
 class GateSettings(_Section):
-    min_rerank_score: float
-    min_sources: PositiveInt
+    # Scale: sigmoid(cross-encoder logit) in [0, 1]. Outside that range the gate would
+    # either never or always fire, so a typo like 3 instead of 0.3 must fail at startup.
+    min_rerank_score: float = Field(ge=0, le=1)
+    min_sources: PositiveInt  # confident <=> >= this many passages score >= threshold
 
 
 class LLMSettings(_Section):
@@ -344,12 +396,17 @@ class Settings(BaseSettings):
     def _cross_section_checks_and_paths(self) -> Self:
         if self.rerank.top_n > self.retrieval.top_k:
             raise ValueError("rerank.top_n must be <= retrieval.top_k")
+        if self.gate.min_sources > self.rerank.top_n:
+            # The gate counts passages among the reranked top_n; asking for more than
+            # top_n would make every query abstain.
+            raise ValueError("gate.min_sources must be <= rerank.top_n")
 
         # Make every path absolute (anchored at the project root) once, here,
         # so no other module ever has to think about the working directory.
         self.data.raw_dir = _resolve(self.data.raw_dir)
         self.data.extracted_dir = _resolve(self.data.extracted_dir)
         self.data.chunks_dir = _resolve(self.data.chunks_dir)
+        self.data.embeddings_dir = _resolve(self.data.embeddings_dir)
         self.embedding.cache_dir = _resolve(self.embedding.cache_dir)
         self.qdrant.path = _resolve(self.qdrant.path)
         self.eval.golden_set = _resolve(self.eval.golden_set)
@@ -365,4 +422,4 @@ def get_settings() -> Settings:
 
 settings = get_settings()
 
-__all__ = ["PROJECT_ROOT", "Settings", "get_settings", "settings"]
+__all__ = ["PROJECT_ROOT", "ChunkVariant", "Settings", "get_settings", "settings"]

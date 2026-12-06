@@ -18,6 +18,7 @@ data:
   raw_dir: data/raw
   extracted_dir: data/interim/extracted
   chunks_dir: data/processed/chunks
+  embeddings_dir: data/processed/embeddings   # dense-vector cache (index.py); portable .npz
   # Filled in after Phase 2 exploration — never guessed:
   # confirmed join key
   metadata_join_key: path            # metadata column holding doc_id
@@ -59,44 +60,60 @@ chunking:
   include_context_header: true   # ablation switch: "+headers"
 
 # --- Embeddings (Phase 5) -----------------------------------------------------
+# Both models run through fastembed (ONNX Runtime, no torch). Verified 2026-12-05:
+# fastembed 0.9.1 lists BAAI/bge-base-en-v1.5, Qdrant/bm25 and BAAI/bge-reranker-base.
 embedding:
   dense_model: BAAI/bge-base-en-v1.5
-  dense_dim: 768
-  sparse_model: Qdrant/bm25
-  batch_size: 32
+  dense_dim: 768                 # checked against the model at startup; mismatch => error
+  sparse_model: Qdrant/bm25      # client computes TF only; Qdrant applies IDF (modifier)
+  batch_size: 16                 # texts per ONNX pass; measured best on CPU (32 was 3.6x slower)
+  threads: null                  # ONNX intra-op threads; null => onnxruntime default
+  parallel: null                 # fastembed data-parallel workers: null = 1 process,
+                                 # 0 = all cores, N = N workers (measured: no gain on CPU)
+  cuda: false                    # true only on a GPU box with fastembed-gpu (Kaggle run)
   cache_dir: models              # git-ignored; keeps model downloads in-project
   # BGE v1.5 recommends this instruction for short-query -> passage retrieval.
-  # Applied to queries only, never to passages. Ablate on/off.
+  # Applied to queries only, never to passages. Ablate on/off ("" = off).
   query_instruction: "Represent this sentence for searching relevant passages: "
 
 # --- Vector store (Phase 5) ---------------------------------------------------
 qdrant:
-  url: null                      # null => local embedded mode at `path`
-  path: qdrant_data
-  collection: lexsc_judgments
+  url: null                      # null => embedded mode at `path` (tests, dev sample only)
+                                 # full index => http://localhost:6333 (Docker server)
+  path: qdrant_data              # embedded-mode storage; git-ignored
+  timeout_s: 60                  # client request timeout (large upserts, cold start)
+  # One collection per chunk variant, so ablations switch collections, not code.
+  # Name = "<collection_prefix>_<variant with '-' -> '_'>", e.g. lexsc_judgments_paragraph.
+  collection_prefix: lexsc_judgments
+  variant: paragraph             # paragraph | paragraph-noheader | fixed
+                                 # also selects input dir: <chunks_dir>/<variant>/
   dense_vector_name: dense
   sparse_vector_name: bm25
-  upsert_batch_size: 64
+  upsert_batch_size: 64          # points per upsert request
 
 # --- Retrieval (Phase 5) ------------------------------------------------------
 retrieval:
   mode: hybrid                   # dense_only | sparse_only | hybrid
-  prefetch_limit: 50             # candidates from EACH of dense and sparse
-  top_k: 50                      # fused candidates passed to the reranker
+  prefetch_limit: 50             # candidates from EACH of dense and sparse (hybrid)
+  top_k: 50                      # candidates returned to the reranker; must be
+                                 # <= prefetch_limit (validated in config.py)
 
 # --- Reranking (Phase 5) ------------------------------------------------------
 rerank:
   enabled: true                  # ablation switch: "+rerank"
-  model: BAAI/bge-reranker-base
-  top_n: 6                       # passages sent to the LLM
+  model: BAAI/bge-reranker-base  # fastembed TextCrossEncoder (swap point: Reranker protocol)
+  top_n: 6                       # passages sent to the LLM; must be <= retrieval.top_k
   batch_size: 16
-  max_length: 512
+  max_length: 512                # query + passage tokens the cross-encoder sees
+  include_header: true           # score "header\n\ntext" (same input as embedding); ablate
 
 # --- Confidence gate / abstention (Phase 5–7) -----------------------------------
 gate:
+  # Scores are sigmoid(cross-encoder logit), i.e. 0..1. The raw logit is also kept.
   # PLACEHOLDER — calibrated on the golden set in Phase 6. Not a tuned value.
-  min_rerank_score: 0.3          # best passage below this => abstain, skip LLM
-  min_sources: 1
+  min_rerank_score: 0.3          # a passage "counts" if its score >= this
+  min_sources: 1                 # confident <=> >= this many passages count;
+                                 # must be <= rerank.top_n (validated in config.py)
 
 # --- LLM (Phase 7) ------------------------------------------------------------
 llm:
