@@ -290,11 +290,19 @@ class RetrievalSettings(_Section):
 
 class RerankSettings(_Section):
     enabled: bool
-    model: str
+    model: str  # any fastembed TextCrossEncoder; the gate threshold is calibrated per model
+    candidates: PositiveInt  # retrieval hits that get cross-encoded (cost is linear in it)
     top_n: PositiveInt
     batch_size: PositiveInt
-    max_length: PositiveInt
     include_header: bool  # score "header\n\ntext" like the embedder does (ablation)
+    # No max_length: fastembed fixes truncation at 512 tokens (measured), so a key here
+    # would claim a control we don't have.
+
+    @model_validator(mode="after")
+    def _top_n_fits_candidates(self) -> Self:
+        if self.top_n > self.candidates:
+            raise ValueError(f"top_n ({self.top_n}) must be <= candidates ({self.candidates})")
+        return self
 
 
 class GateSettings(_Section):
@@ -396,6 +404,8 @@ class Settings(BaseSettings):
     def _cross_section_checks_and_paths(self) -> Self:
         if self.rerank.top_n > self.retrieval.top_k:
             raise ValueError("rerank.top_n must be <= retrieval.top_k")
+        if self.rerank.candidates > self.retrieval.top_k:
+            raise ValueError("rerank.candidates must be <= retrieval.top_k")
         if self.gate.min_sources > self.rerank.top_n:
             # The gate counts passages among the reranked top_n; asking for more than
             # top_n would make every query abstain.

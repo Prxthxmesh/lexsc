@@ -99,17 +99,24 @@ retrieval:
                                  # <= prefetch_limit (validated in config.py)
 
 # --- Reranking (Phase 5) ------------------------------------------------------
+# Measured, 50 real pairs on the dev CPU: bge-reranker-base 27.5 s,
+# jina-reranker-v1-turbo-en 7.0 s, ms-marco-MiniLM-L-6-v2 6.0 s. fastembed truncates each
+# pair to 512 tokens (longest_first) - fixed by the library, so there is no max_length key.
 rerank:
   enabled: true                  # ablation switch: "+rerank"
-  model: BAAI/bge-reranker-base  # fastembed TextCrossEncoder (swap point: Reranker protocol)
-  top_n: 6                       # passages sent to the LLM; must be <= retrieval.top_k
+  # PROVISIONAL default (fastest). Phase 6 benchmarks MiniLM-L-6, jina-v1-turbo,
+  # bge-reranker-base and no reranker: Recall/MRR/nDCG + p50/p95 latency -> README table.
+  model: Xenova/ms-marco-MiniLM-L-6-v2
+  candidates: 20                 # top retrieval hits that get cross-encoded (cost ~ linear);
+                                 # top_n <= candidates <= retrieval.top_k (validated)
+  top_n: 6                       # passages sent to the LLM
   batch_size: 16
-  max_length: 512                # query + passage tokens the cross-encoder sees
   include_header: true           # score "header\n\ntext" (same input as embedding); ablate
 
 # --- Confidence gate / abstention (Phase 5–7) -----------------------------------
 gate:
-  # Scores are sigmoid(cross-encoder logit), i.e. 0..1. The raw logit is also kept.
+  # Scores are sigmoid(cross-encoder logit), i.e. 0..1. Logit scales differ per model, so
+  # this threshold belongs to rerank.model: changing the model => recalibrate.
   # PLACEHOLDER — calibrated on the golden set in Phase 6. Not a tuned value.
   min_rerank_score: 0.3          # a passage "counts" if its score >= this
   min_sources: 1                 # confident <=> >= this many passages count;

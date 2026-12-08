@@ -116,3 +116,16 @@ def test_embeddings_dir_absolute_and_cuda_off_by_default():
     assert s.data.embeddings_dir.is_absolute()
     assert s.data.embeddings_dir.name == "embeddings"
     assert s.embedding.cuda is False
+
+
+def test_rerank_candidates_bounds():
+    with pytest.raises(ValidationError, match="candidates"):
+        make(rerank={"candidates": 4, "top_n": 6})
+    with pytest.raises(ValidationError, match="candidates"):
+        make(retrieval={"prefetch_limit": 50, "top_k": 10}, rerank={"candidates": 20})
+
+
+def test_rerank_max_length_key_removed():
+    # fastembed fixes truncation at 512; the old key must not silently linger in a YAML.
+    with pytest.raises(ValidationError, match="max_length"):
+        make(rerank={"max_length": 512})
