@@ -461,6 +461,7 @@ def build_meta(
     settings: Settings,
     runner: Runner,
     questions: Sequence[GoldenQuestion],
+    golden_all: Sequence[GoldenQuestion],
     golden_path: Path,
     counts: dict[str, object],
     args: argparse.Namespace,
@@ -470,12 +471,19 @@ def build_meta(
     except Exception:  # embedded store or older server: not essential
         qdrant_version = "unknown"
     n_ans = sum(q.answerable for q in questions)
+    subset = (
+        ""
+        if len(questions) == len(golden_all)
+        else f" | SUBSET: first {len(questions)} of {len(golden_all)} (--limit)"
+    )
     e = settings.embedding
     return {
         "date": datetime.now().isoformat(timespec="seconds"),
         "git": git_state(),
-        "golden": f"{golden_path} fp={golden_fingerprint(questions)} "
-        f"({len(questions)} q: {n_ans} answerable, {len(questions) - n_ans} unanswerable)",
+        # fingerprint of the WHOLE file, so a --limit smoke run still names its golden set
+        "golden": f"{golden_path} fp={golden_fingerprint(golden_all)} "
+        f"({len(questions)} q run: {n_ans} answerable, {len(questions) - n_ans} unanswerable)"
+        + subset,
         "qdrant": f"{settings.qdrant.url or settings.qdrant.path} v{qdrant_version}",
         "collections": ", ".join(f"{k}={v:,}" for k, v in counts.items()),
         "embedding": f"{e.dense_model} + {e.sparse_model}, threads={e.threads}",
@@ -544,9 +552,10 @@ def select_specs(suite: str, only: Sequence[str] | None) -> list[ExperimentSpec]
 
 
 def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
-    questions = load_golden(args.golden)[: args.limit]
-    for problem in coverage_problems(questions):
-        print(f"note: golden coverage: {problem}")
+    golden_all = load_golden(args.golden)
+    questions = golden_all[: args.limit]
+    for problem in coverage_problems(golden_all):  # the file, not the --limit subset
+        print(f"WARNING golden coverage: {problem}")
     runner = make_runner(settings, fake=args.fake)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -556,7 +565,9 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
             specs, counts = preflight(
                 runner, select_specs(suite, args.only), questions, strict=not args.fake
             )
-            meta = build_meta(settings, runner, questions, Path(args.golden), counts, args)
+            meta = build_meta(
+                settings, runner, questions, golden_all, Path(args.golden), counts, args
+            )
             runs: list[SpecRun] = []
             print(f"[{suite}] {len(specs)} specs x {len(questions)} questions")
             for spec in specs:

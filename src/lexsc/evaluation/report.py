@@ -154,7 +154,7 @@ def latency_table(results: Sequence[ExperimentResult]) -> list[str]:
 
 
 def headnote_table(results: Sequence[ExperimentResult], ci: bool = True) -> list[str]:
-    header = ["Policy", "Recall@10", "nDCG@10", "source hit@top_n", "headnote share of sources"]
+    header = ["Configuration", "Recall@10", "nDCG@10", "source hit@top_n", "headnote share"]
     rows = [
         [
             r.spec.label,
