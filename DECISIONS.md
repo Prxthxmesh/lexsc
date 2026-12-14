@@ -80,3 +80,105 @@ D4.11 Known issues: TOC dot leaders inflate WordPiece (collapse dot runs in clea
      2023_8_581_802 op1 1-5, 2023_6_655_668 op1 1-2); 2022_6_1_381 para 92 -> 306 parts;
      preamble chunks ≈ 17% of the index (Phase 6 to measure); bench names need a canonical key
      before bench filtering (Phase 5).
+
+## Phase 5 — Index, hybrid retrieval, rerank (2026-12-05 → 2026-12-09)
+
+**D5.1 One Qdrant collection per chunk variant.**
+`<collection_prefix>_<variant>` (`lexsc_judgments_paragraph`, `_paragraph_noheader`, `_fixed`),
+selected by `qdrant.variant` (also selects `data/processed/chunks/<variant>/`).
+Why: BM25 IDF is per collection; mixing variants would mix term statistics and triple each
+text. Ablation = switch an env var, not code.
+
+**D5.2 Embeddings: fastembed `BAAI/bge-base-en-v1.5` (768-d, cosine) + `Qdrant/bm25` sparse
+with `modifier=IDF`.** fastembed computes only BM25's TF part; Qdrant applies IDF per
+collection. Measured: fastembed adds **no** BGE query prefix → `embed.py` prepends
+`query_instruction` to queries only (ablation switch). Sparse queries use `query_embed`
+(1.0 per term) and never get the instruction. One module (`embed.py`) serves index and query
+side so they cannot drift.
+
+**D5.3 Content-addressed embedding cache + document-level idempotency.**
+`embed_key = sha256(dense model | sparse model | exact embedded text)` is both the cache key
+(`data/processed/embeddings/<variant>/year=YYYY/<doc_id>.npz`, keys + float32, no pickle) and
+the up-to-date check: a doc is skipped iff its key set in Qdrant equals the JSONL's.
+Otherwise delete-by-doc_id, then upsert (chunk ids are index-based; stale higher indices
+must go). Flags: `--embed-only`, `--require-cache`, `--recreate`, `--fake-embeddings`
+(collection suffix `_fake`, no cache), `--doc-ids`.
+
+**D5.4 Bulk embedding on a Kaggle T4, not the laptop.**
+Measured on the dev CPU: 4.5 chunks/s cool → ~1/s sustained (thermal throttling;
+batch 16 + 12 threads best, batch 32 3.6× slower, `parallel=0` no gain) → ~27 h for the
+paragraph variant alone. Kaggle chosen over Colab (published ~30 GPU-h/week quota, batch
+"Save & Run All" without idle timeout, persistent datasets/outputs). Same code
+(`index.py --embed-only`, `LEXSC_EMBEDDING__CUDA=true`) → all 3 variants (253,997 chunks)
+cached; parity check CPU vs GPU on 217 chunks. Runbook: `scripts/kaggle_embed.md`.
+Threads are machine-specific → `.env` (`LEXSC_EMBEDDING__THREADS=12`), not settings.yaml.
+
+**D5.5 Qdrant: Docker server for real data, embedded mode for tests only.**
+Container `lexsc-qdrant`, named volume `lexsc_qdrant`; `.env`
+`LEXSC_QDRANT__URL=http://127.0.0.1:6333` (`localhost` hits the Windows IPv6 fallback:
+worse first-call and p95). Indexed points: 96,737 / 79,936 / 77,324, 0 cache misses,
+status green. Embedded mode on Windows cannot delete an open collection's SQLite file
+(`delete_collection` ignores errors) → `--recreate` now verifies emptiness and purges by id.
+
+**D5.6 Hybrid = one Query API call: dense + BM25 prefetches (50 each) fused by RRF, top_k 50.**
+Filters go inside each prefetch (filtered search, not post-filtering). Empty BM25 query
+(all stopwords) → dense only, recorded in `notes`/`mode`; sparse_only → no results.
+Observed: Qdrant's default RRF scores fit `1/(1 + rank)` per branch (small constant, not the
+paper's 60) → top ranks dominate; tune in Phase 6 if the server supports it.
+Warm in-process search latency: sparse p50 ~34 ms, dense ~115 ms, hybrid ~200 ms.
+
+**D5.7 Filters: year range + judges (best-effort).**
+`year` = SCR volume year (≈ decision year, not identical). Judges: full name →
+`name_key` (`M.R.SHAH`) on `bench_keys`; single word → `bench_surnames` (looser, can collide).
+Replaced by a canonical judge key in task P4.
+
+**D5.8 Reranker: `Xenova/ms-marco-MiniLM-L-6-v2` (provisional), 20 candidates → top 6.**
+Measured, 50 real pairs on CPU: bge-reranker-base 27.5 s, jina-reranker-v1-turbo-en 7.0 s,
+MiniLM-L-6 6.0 s. `rerank.candidates` added (top_n ≤ candidates ≤ retrieval.top_k);
+`rerank.max_length` removed (fastembed fixes truncation at 512, longest_first). bge/jina one
+config line away; Phase 6 benchmarks all three + no reranker.
+
+**D5.9 Gate = sigmoid(logit) ≥ threshold for ≥ min_sources passages; threshold is per model.**
+Top logits for one query: bge ~4.6, jina ~1.2, MiniLM ~7.2 → change model ⇒ recalibrate.
+`min_rerank_score` 0.3 is a placeholder (Phase 6 calibrates on unanswerable questions;
+MiniLM's sigmoid saturates at 0.996–0.999 for relevant passages, so a logit threshold may be
+better). Reranking disabled ⇒ `confident=None` ("gate not applicable" ≠ "passed").
+Control query (jaywalking fine) abstains at 0.065.
+
+**D5.10 (OPEN) Headnotes are retrievable but not citable.**
+Preamble/headnote chunks (~17%) dominate BM25 and score high with every reranker (bge also
+lifts the "CASE DETAILS" block), but they are written by the law reporter, not the Court, and
+have no paragraph numbers. Options for Phase 6/7: retrieval-only (never a cited source),
+down-weight, or drop. Decide by measurement.
+
+**D5.11 Ablations on the full corpus.**
+The GPU cache made full-corpus ablations cheap; `eval/ablation_doc_ids.txt` (200 dev-sample
+docs, 100/100 years, 10 new-layout) stays for fast iteration (`--doc-ids`).
+
+**D5.12 Known issues / open measurements.**
+- In `search_demo`, `dense_only` (~1.1 s incl. query embedding) runs slower than `hybrid`
+  (~0.5 s) — it always runs right after the previous reranking. Hypothesis (unverified):
+  ONNX Runtime thread spinning between the two sessions. Phase 6 times stages separately.
+- `paragraph_noheader` 1,403 and `fixed` 157 chunks have no BM25 terms (dense-only reachable).
+- Several chunks per case in top results (e.g. 4/5 Priya Indoria) → doc-level metrics in
+  Phase 6, grouping by case in Phase 7. Split paragraphs appear twice (para 16 ×2).
+- One-query CLI runs pay a cold start (0.5–0.8 s search); Phase 6/8 report warm p50/p95.
+
+**D6.1 (OPEN) Oversized paragraph runs: fix before Phase 7 citations.**
+Found while curating the golden set: in 2022_10_827_902 (Mohammad Irfan) the chunks labelled
+para 24 (70 chunks) contain the text of paras 17-23 and quoted High Court paragraphs.
+Probe over the paragraph variant: single-paragraph runs p50 1 / p90 4 / p99 13 chunks, max 306
+(2022_6_1_381 para 92). Runs with >= 20 chunks, or >= 5 after a numbering gap: 137 runs in 98
+docs, 4,315 of 79,823 body chunks (5.4%). The top runs show NO numbering gap, so the mechanism is
+not "skipped numbers"; candidate: an earlier (quoted) occurrence takes the labels (cf. D4.11).
+Phase 4's "99.5% of docs paragraph-chunked" statistic did not reveal this.
+Decision: Phase 6 runs on the current index (doc-level metrics are unaffected; the
++paragraph ablation gain is a conservative estimate). Diagnose chunk.py, re-chunk, re-embed
+and re-index at the start of Phase 7, then re-run the Phase 6 suites and update the README.
+
+**D6.2 Ablation order adapted to the indexed collections.**
+The fixed collection was embedded with context headers (77,324/77,324 chunks), so
+fixed -> paragraph-noheader would change two things at once. Forward path keeps headers on:
+dense+fixed -> +paragraph -> +hybrid RRF -> +rerank; the header effect is a leave-one-out row
+(paragraph-noheader vs paragraph, dense only). A fixed-noheader collection was judged not
+worth a re-embed.
