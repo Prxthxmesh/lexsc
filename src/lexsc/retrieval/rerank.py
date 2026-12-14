@@ -1,4 +1,4 @@
-"""Cross-encoder reranking + confidence gate (Phase 5).
+"""Cross-encoder reranking + confidence gate (Phase 5, + headnote policies in Phase 6).
 
     hybrid.py top_k (50) -> first `candidates` (20) -> cross-encoder -> best `top_n` (6)
                                                                      -> gate: confident?
@@ -23,6 +23,17 @@ recalibrate gate.min_rerank_score (Phase 6).
 rerank.enabled = false (ablation arm): retrieval order is kept, scores are None and
 `confident` is None, i.e. "gate not applicable" - Phase 7 then answers without abstaining.
 
+Headnote policies (D5.10; headnote = payload method "preamble"), default "keep":
+    keep            headnotes compete like any chunk.
+    retrieval_only  headnotes are ranked (they still lift their judgment) but never become
+                    sources: `passages` skips them. `ranked` still contains them.
+    downweight      sort by logit - headnote_penalty for headnotes; `score` = sigmoid of that.
+    drop            nothing to do here: hybrid.SearchFilters(exclude_methods=("preamble",))
+                    removes them at search time.
+RerankResult.ranked = every scored candidate, best first (Phase 6 metrics rank docs over it);
+RerankResult.passages = the top_n sources after the policy (what Phase 7 cites and the gate
+judges).
+
 CLI:
     uv run python -m lexsc.retrieval.rerank "Can a conviction rest solely on a dying
         declaration?" [--model NAME] [--candidates 20] [--no-rerank] [--fake] [--variant V]
@@ -38,13 +49,21 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from lexsc.ingest.chunk import embed_text
 from lexsc.retrieval.hybrid import Candidate, HybridRetriever, SearchFilters
 
 if TYPE_CHECKING:
     from lexsc.config import Settings
+
+
+HeadnotePolicy = Literal["keep", "retrieval_only", "downweight", "drop"]
+HEADNOTE_POLICIES: tuple[HeadnotePolicy, ...] = ("keep", "retrieval_only", "downweight", "drop")
+
+
+def is_headnote(candidate: Candidate) -> bool:
+    return candidate.payload.get("method") == "preamble"
 
 
 # ------------------------------------------------------------------------ rerankers
@@ -124,26 +143,38 @@ class RankedPassage:
     candidate: Candidate
     rank: int  # 1-based after reranking (== retrieval rank when reranking is off)
     logit: float | None  # raw cross-encoder output; None when reranking is off
-    score: float | None  # sigmoid(logit) in [0, 1]: what the gate compares
+    score: float | None  # sigmoid(logit - penalty) in [0, 1]: what the gate compares
+    penalty: float = 0.0  # > 0 only for headnotes under the "downweight" policy
 
     @property
     def retrieval_rank(self) -> int:
         return self.candidate.rank
 
+    @property
+    def adjusted_logit(self) -> float | None:
+        return None if self.logit is None else self.logit - self.penalty
+
 
 @dataclass
 class RerankResult:
     query: str
-    passages: list[RankedPassage]  # best first, at most top_n
+    passages: list[RankedPassage]  # sources: best first, at most top_n, after the policy
     confident: bool | None  # None = gate not applicable (reranking disabled)
     model: str | None
     n_scored: int  # pairs actually sent to the cross-encoder
     timings_ms: dict[str, float] = field(default_factory=dict)
+    ranked: list[RankedPassage] = field(default_factory=list)  # all scored, best first
 
     @property
     def best_score(self) -> float | None:
         scores = [p.score for p in self.passages if p.score is not None]
         return max(scores) if scores else None
+
+    @property
+    def best_logit(self) -> float | None:
+        """Best (adjusted) logit among the sources: the value the gate is calibrated on."""
+        logits = [p.adjusted_logit for p in self.passages if p.adjusted_logit is not None]
+        return max(logits) if logits else None
 
 
 def gate(scores: Sequence[float], *, min_score: float, min_sources: int) -> bool:
@@ -173,11 +204,19 @@ class RerankStage:
         include_header: bool = True,
         min_score: float = 0.3,
         min_sources: int = 1,
+        headnote: HeadnotePolicy = "keep",
+        headnote_penalty: float = 2.0,
     ) -> None:
         if enabled and reranker is None:
             raise ValueError("a reranker is required when reranking is enabled")
         if not 1 <= top_n <= candidates:
             raise ValueError(f"need 1 <= top_n ({top_n}) <= candidates ({candidates})")
+        if headnote not in HEADNOTE_POLICIES:
+            raise ValueError(f"unknown headnote policy {headnote!r}")
+        if headnote == "downweight" and not enabled:
+            raise ValueError("headnote='downweight' needs reranking (it shifts logits)")
+        if headnote_penalty < 0:
+            raise ValueError("headnote_penalty must be >= 0")
         self.reranker = reranker
         self.enabled = enabled
         self.candidates = candidates
@@ -185,6 +224,8 @@ class RerankStage:
         self.include_header = include_header
         self.min_score = min_score
         self.min_sources = min_sources
+        self.headnote = headnote
+        self.headnote_penalty = headnote_penalty
 
     @classmethod
     def from_settings(
@@ -203,8 +244,9 @@ class RerankStage:
     def run(self, query: str, candidates: Sequence[Candidate]) -> RerankResult:
         pool = sorted(candidates, key=lambda c: c.rank)[: self.candidates]
         if not self.enabled:
-            passages = [RankedPassage(c, c.rank, None, None) for c in pool[: self.top_n]]
-            return RerankResult(query, passages, confident=None, model=None, n_scored=0)
+            ranked = [RankedPassage(c, c.rank, None, None) for c in pool]
+            return RerankResult(query, self._sources(ranked), confident=None, model=None,
+                                n_scored=0, ranked=ranked)
 
         t0 = time.perf_counter()
         texts = [passage_text(c, include_header=self.include_header) for c in pool]
@@ -213,17 +255,29 @@ class RerankStage:
         if len(logits) != len(pool):
             raise RuntimeError(f"reranker returned {len(logits)} scores for {len(pool)} passages")
 
-        # Best logit first; ties keep the retrieval order (stable, deterministic).
-        order = sorted(range(len(pool)), key=lambda i: (-logits[i], pool[i].rank))
-        passages = [
-            RankedPassage(pool[i], new_rank, logits[i], sigmoid(logits[i]))
-            for new_rank, i in enumerate(order[: self.top_n], 1)
+        penalties = [
+            self.headnote_penalty if self.headnote == "downweight" and is_headnote(c) else 0.0
+            for c in pool
         ]
+        adjusted = [lg - pen for lg, pen in zip(logits, penalties, strict=True)]
+        # Best (adjusted) logit first; ties keep the retrieval order (stable, deterministic).
+        order = sorted(range(len(pool)), key=lambda i: (-adjusted[i], pool[i].rank))
+        ranked = [
+            RankedPassage(pool[i], new_rank, logits[i], sigmoid(adjusted[i]), penalties[i])
+            for new_rank, i in enumerate(order, 1)
+        ]
+        passages = self._sources(ranked)
         confident = gate([p.score for p in passages], min_score=self.min_score,
                          min_sources=self.min_sources)  # no passages => False => abstain
         return RerankResult(query, passages, confident=confident,
                             model=self.reranker.model_name, n_scored=len(pool),
-                            timings_ms={"rerank": elapsed})
+                            timings_ms={"rerank": elapsed}, ranked=ranked)
+
+    def _sources(self, ranked: Sequence[RankedPassage]) -> list[RankedPassage]:
+        """top_n citable passages; retrieval_only skips headnotes (they keep their rank)."""
+        if self.headnote == "retrieval_only":
+            ranked = [p for p in ranked if not is_headnote(p.candidate)]
+        return list(ranked[: self.top_n])
 
 
 # ------------------------------------------------------------------------------ CLI
@@ -253,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help=f"cross-encoder (default {settings.rerank.model})")
     parser.add_argument("--candidates", type=int, default=settings.rerank.candidates)
     parser.add_argument("--no-rerank", action="store_true")
+    parser.add_argument("--headnote", choices=HEADNOTE_POLICIES, default="keep")
     parser.add_argument("--year-from", type=int)
     parser.add_argument("--year-to", type=int)
     parser.add_argument("--fake", action="store_true", help="hashing embedders + overlap reranker")
@@ -271,14 +326,17 @@ def main(argv: list[str] | None = None) -> int:
             threads=settings.embedding.threads, batch_size=r.batch_size)
     stage = RerankStage(reranker, enabled=enabled, candidates=max(args.candidates, r.top_n),
                         top_n=r.top_n, include_header=r.include_header,
-                        min_score=g.min_rerank_score, min_sources=g.min_sources)
+                        min_score=g.min_rerank_score, min_sources=g.min_sources,
+                        headnote=args.headnote)
     if enabled and not args.fake and model_name != r.model:
         print(f"note: gate threshold {g.min_rerank_score} belongs to {r.model}; "
               f"its verdict for {model_name} is not calibrated")
 
     retriever = HybridRetriever.from_settings(settings, variant=args.variant, fake=args.fake)
     try:
-        hits = retriever.search(args.query, filters=SearchFilters(args.year_from, args.year_to))
+        exclude = ("preamble",) if args.headnote == "drop" else ()
+        filters = SearchFilters(args.year_from, args.year_to, exclude_methods=exclude)
+        hits = retriever.search(args.query, filters=filters)
     finally:
         retriever.client.close()
     result = stage.run(args.query, hits.candidates)

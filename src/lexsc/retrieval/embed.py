@@ -21,6 +21,10 @@ type conversion) without downloading 1.5 GB. The Hashing* embedders are determin
 model-free stand-ins: tests use them, and index.py --fake-embeddings uses them to dry-run
 the whole indexing pipeline in seconds.
 
+Phase 6: FastEmbedDense.with_instruction(prefix) returns a copy that shares the loaded ONNX
+model but uses another query prefix (query-instruction on/off ablation, no second model load).
+HashingDenseEmbedder.with_instruction is a no-op so eval code can call it on fakes too.
+
 Smoke test + throughput estimate on real chunks:
     uv run python -m lexsc.retrieval.embed --variant paragraph --n 64 [--fake]
 """
@@ -28,6 +32,7 @@ Smoke test + throughput estimate on real chunks:
 from __future__ import annotations
 
 import argparse
+import copy
 import itertools
 import json
 import logging
@@ -175,6 +180,18 @@ class FastEmbedDense:
         # parallel=None: starting worker processes for one string costs seconds.
         return self._embed([self._instruction + normalize_query(query)], parallel=None)[0]
 
+    @property
+    def query_instruction(self) -> str:
+        return self._instruction
+
+    def with_instruction(self, query_instruction: str) -> FastEmbedDense:
+        """Same loaded model, different query prefix (Phase 6 instruction on/off ablation).
+        A shallow copy shares the ONNX session: no second ~440 MB model load, and the
+        original embedder keeps its prefix."""
+        clone = copy.copy(self)
+        clone._instruction = query_instruction
+        return clone
+
 
 def _to_sparse(embedding: Any) -> SparseVector:
     # .tolist() turns numpy int64/float32 into plain Python ints/floats (JSON/Qdrant-safe).
@@ -271,6 +288,14 @@ class HashingDenseEmbedder:
 
     def embed_query(self, query: str) -> np.ndarray:
         return self._vector(normalize_query(query))
+
+    @property
+    def query_instruction(self) -> str:
+        return ""
+
+    def with_instruction(self, query_instruction: str) -> HashingDenseEmbedder:
+        """No-op: the fake never applies a prefix (keeps eval code uniform)."""
+        return self
 
 
 class HashingSparseEmbedder:

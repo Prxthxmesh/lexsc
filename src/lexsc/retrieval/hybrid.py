@@ -1,4 +1,4 @@
-"""Query -> candidate chunks from Qdrant: dense, BM25, or both fused with RRF (Phase 5).
+"""Query -> candidate chunks from Qdrant: dense, BM25, or both fused with RRF (Phase 5, +6).
 
 Three modes (settings.retrieval.mode, overridable per call - the Phase 6 ablation axis):
 
@@ -15,6 +15,12 @@ against each other. Consequence: fused scores are small numbers with no meaning 
 Filters are applied INSIDE each prefetch (filterable search), not after it: a year filter
 still returns prefetch_limit matching candidates instead of 50 candidates minus the
 non-matching ones.
+
+Phase 6 additions (defaults = Phase 5 behaviour):
+- SearchFilters.exclude_methods: must_not on payload "method"; ("preamble",) drops headnote
+  chunks at search time (D5.10 "drop" policy). Wants a keyword payload index on "method".
+- rrf_k: None keeps Qdrant's default RRF (FusionQuery); an int sends RrfQuery(Rrf(k=...)),
+  score = sum 1 / (k + rank). Small k sharpens the advantage of top ranks; large k flattens it.
 
 CLI (one query, quick look):
     uv run python -m lexsc.retrieval.hybrid "dying declaration corroboration" \
@@ -58,11 +64,14 @@ class SearchFilters:
     judges: every listed judge must be on the bench. A full name ("M. R. SHAH",
     "M.R. Shah") matches the exact name key; a single word ("Shah") matches the surname
     key - looser, and it can match two different judges with the same surname.
+
+    exclude_methods: chunk methods to leave out, e.g. ("preamble",) = no headnotes.
     """
 
     year_from: int | None = None
     year_to: int | None = None
     judges: tuple[str, ...] = ()
+    exclude_methods: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (self.year_from is not None and self.year_to is not None
@@ -70,7 +79,8 @@ class SearchFilters:
             raise ValueError(f"year_from {self.year_from} > year_to {self.year_to}")
 
     def is_empty(self) -> bool:
-        return self.year_from is None and self.year_to is None and not self.judges
+        return (self.year_from is None and self.year_to is None and not self.judges
+                and not self.exclude_methods)
 
     def to_qdrant(self) -> models.Filter | None:
         if self.is_empty():
@@ -89,7 +99,13 @@ class SearchFilters:
             else:
                 must.append(models.FieldCondition(
                     key="bench_surnames", match=models.MatchValue(value=key)))
-        return models.Filter(must=must) if must else None
+        must_not: list[models.FieldCondition] = []
+        if self.exclude_methods:
+            must_not.append(models.FieldCondition(
+                key="method", match=models.MatchAny(any=list(self.exclude_methods))))
+        if not must and not must_not:
+            return None
+        return models.Filter(must=must or None, must_not=must_not or None)
 
 
 # ------------------------------------------------------------------------- results
@@ -158,11 +174,14 @@ class HybridRetriever:
         mode: Mode = "hybrid",
         prefetch_limit: int = 50,
         top_k: int = 50,
+        rrf_k: int | None = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError(f"unknown mode {mode!r}; expected one of {MODES}")
         if top_k > prefetch_limit:
             raise ValueError("top_k must be <= prefetch_limit")
+        if rrf_k is not None and rrf_k < 1:
+            raise ValueError(f"rrf_k must be >= 1, got {rrf_k}")
         self.client = client
         self.collection = collection
         self.dense = dense
@@ -171,6 +190,7 @@ class HybridRetriever:
         self.mode = mode
         self.prefetch_limit = prefetch_limit
         self.top_k = top_k
+        self.rrf_k = rrf_k
 
     @classmethod
     def from_settings(
@@ -180,6 +200,7 @@ class HybridRetriever:
         client: QdrantClient | None = None,
         variant: str | None = None,
         fake: bool = False,
+        rrf_k: int | None = None,
     ) -> HybridRetriever:
         q, r = settings.qdrant, settings.retrieval
         dense, sparse = load_embedders(settings.embedding, fake=fake)
@@ -187,7 +208,7 @@ class HybridRetriever:
         return cls(
             client or open_client(settings), collection, dense, sparse,
             names=VectorNames(q.dense_vector_name, q.sparse_vector_name),
-            mode=r.mode, prefetch_limit=r.prefetch_limit, top_k=r.top_k,
+            mode=r.mode, prefetch_limit=r.prefetch_limit, top_k=r.top_k, rrf_k=rrf_k,
         )
 
     def search(
@@ -239,13 +260,19 @@ class HybridRetriever:
                     models.Prefetch(query=self._sparse(sparse_vec), using=self.names.sparse,
                                     filter=qfilter, limit=self.prefetch_limit),
                 ],
-                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                query=self.fusion_query(),
                 limit=top_k,
                 with_payload=True,
             )
         result.timings_ms["search"] = (time.perf_counter() - t1) * 1000
         result.candidates = [Candidate.from_point(p, i) for i, p in enumerate(response.points, 1)]
         return result
+
+    def fusion_query(self) -> models.FusionQuery | models.RrfQuery:
+        """Qdrant's default RRF, or RRF with an explicit k (Qdrant >= 1.16 server)."""
+        if self.rrf_k is None:
+            return models.FusionQuery(fusion=models.Fusion.RRF)
+        return models.RrfQuery(rrf=models.Rrf(k=self.rrf_k))
 
     @staticmethod
     def _sparse(vec: Any) -> models.SparseVector:
