@@ -21,6 +21,8 @@ Phase 6 additions (defaults = Phase 5 behaviour):
   chunks at search time (D5.10 "drop" policy). Wants a keyword payload index on "method".
 - rrf_k: None keeps Qdrant's default RRF (FusionQuery); an int sends RrfQuery(Rrf(k=...)),
   score = sum 1 / (k + rank). Small k sharpens the advantage of top ranks; large k flattens it.
+- stable_order(): results sorted by (score desc, point id) so tied RRF scores come back in the
+  same order on every call (D6.6).
 
 CLI (one query, quick look):
     uv run python -m lexsc.retrieval.hybrid "dying declaration corroboration" \
@@ -159,6 +161,19 @@ class SearchResult:
 # ----------------------------------------------------------------------- retriever
 
 
+def stable_order(points: Sequence[Any]) -> list[Any]:
+    """Score descending, ties broken by point id (D6.6).
+
+    RRF fuses RANKS, so a point ranked (3 dense, 7 BM25) and one ranked (7, 3) get exactly the
+    same score; Qdrant returns such ties in a call-dependent order. Measured on the golden set:
+    hybrid nDCG@10 varied 0.8877-0.8931 across 5 identical runs. Sorting here makes every call
+    return the same order, so reranking (which takes the first `candidates`) and the eval are
+    reproducible. Python's sort is stable, so already-distinct scores keep Qdrant's order.
+    """
+    return sorted(points, key=lambda p: (-float(p.score), str(p.id)))
+
+
+
 class HybridRetriever:
     """Embeds the query and runs one Qdrant Query API call. Every dependency is injected,
     so tests use hashing embedders and QdrantClient(':memory:')."""
@@ -265,7 +280,9 @@ class HybridRetriever:
                 with_payload=True,
             )
         result.timings_ms["search"] = (time.perf_counter() - t1) * 1000
-        result.candidates = [Candidate.from_point(p, i) for i, p in enumerate(response.points, 1)]
+        result.candidates = [
+            Candidate.from_point(p, i) for i, p in enumerate(stable_order(response.points), 1)
+        ]
         return result
 
     def fusion_query(self) -> models.FusionQuery | models.RrfQuery:

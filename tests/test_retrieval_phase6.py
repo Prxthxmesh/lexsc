@@ -198,3 +198,44 @@ def test_hashing_with_instruction_is_noop() -> None:
 
     fake = HashingDenseEmbedder(dim=8)
     assert fake.with_instruction("x") is fake and fake.query_instruction == ""
+
+
+# --------------------------------------------------------------------------- determinism (D6.6)
+def test_stable_order_breaks_ties_by_point_id() -> None:
+    from types import SimpleNamespace
+
+    from lexsc.retrieval.hybrid import stable_order
+
+    pts = [SimpleNamespace(id=i, score=s) for i, s in [(7, 0.5), (3, 0.5), (9, 0.9), (1, 0.5)]]
+    first = [p.id for p in stable_order(pts)]
+    again = [p.id for p in stable_order(list(reversed(pts)))]
+    assert first == again == [9, 1, 3, 7]
+
+
+def test_search_order_is_independent_of_server_tie_order() -> None:
+    from types import SimpleNamespace
+
+    def point(pid: int, score: float) -> SimpleNamespace:
+        return SimpleNamespace(id=pid, score=score, payload={"doc_id": f"D{pid}", "text": "t"})
+
+    class ShufflingClient:
+        """Returns the same tied points in a different order on each call."""
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def query_points(self, **kwargs):
+            self.calls += 1
+            pts = [point(1, 0.5), point(2, 0.5), point(3, 0.5)]
+            return SimpleNamespace(points=pts if self.calls % 2 else pts[::-1])
+
+    r = HybridRetriever(
+        ShufflingClient(),
+        "t",
+        StubDense(),
+        StubSparse(),
+        top_k=3,  # type: ignore[arg-type]
+        prefetch_limit=3,
+    )
+    runs = [[c.doc_id for c in r.search("q").candidates] for _ in range(4)]
+    assert all(run == ["D1", "D2", "D3"] for run in runs)

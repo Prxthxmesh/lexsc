@@ -118,7 +118,7 @@ gate:
   # Scores are sigmoid(cross-encoder logit), i.e. 0..1. Logit scales differ per model, so
   # this threshold belongs to rerank.model: changing the model => recalibrate.
   # PLACEHOLDER — calibrated on the golden set in Phase 6. Not a tuned value.
-  min_rerank_score: 0.3          # a passage "counts" if its score >= this
+  min_rerank_score: 0.938        # MiniLM logit +2.72, calibrated on golden fp 1b2f3bcb25bf
   min_sources: 1                 # confident <=> >= this many passages count;
                                  # must be <= rerank.top_n (validated in config.py)
 

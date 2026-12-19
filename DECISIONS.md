@@ -182,3 +182,41 @@ fixed -> paragraph-noheader would change two things at once. Forward path keeps 
 dense+fixed -> +paragraph -> +hybrid RRF -> +rerank; the header effect is a leave-one-out row
 (paragraph-noheader vs paragraph, dense only). A fixed-noheader collection was judged not
 worth a re-embed.
+
+**D6.3 Reranker: Xenova/ms-marco-MiniLM-L-6-v2, 20 candidates.**
+rerankers suite (fp 1b2f3bcb25bf, n=27): nDCG@10 0.888 -> 0.934 [+0.01, +0.10]*, MRR 0.910 -> 0.981;
+jina-turbo ties on quality (0.934) but is slower (rerank p50 1.54 s vs 1.34 s); bge-reranker-base
+is not significantly better than no rerank (+0.006 ns) at 5.1 s. Gate AUROC: MiniLM 0.946, jina 0.949, bge 0.939.
+
+**D6.4 Gate threshold: MiniLM logit +2.72 (sigmoid 0.938), replacing 0.3.**
+Rule: lowest false-answer rate with false abstain <= 10%. In-sample: 2/11 false answers (18%),
+2/27 false abstains (7%); leave-one-out 27% / 11%. The old 0.3 answered 6/11 unanswerable (55%).
+Only 11 negatives: re-calibrate once the golden set grows.
+<!-- 
+**D6.5 (OPEN) Context headers do not improve doc-level dense retrieval.**
+a5 (no headers) vs a2: nDCG@10 +0.008 ns, Recall@10 0.893 -> 0.941. Hypothesis: a judgment-wide
+header pulls all of its chunks together and dilutes topic. Per-category check pending; headers
+still feed the reranker and LLM context. -->
+
+**D6.5 Context headers kept (doc-level effect not significant, category trade-off).**
+a2 (headers) vs a5 (none), dense only, n=27: nDCG@10 overall +0.008 ns in favour of no headers;
+statute 0.715 vs 0.771 (hurt), doctrine 0.874 vs 0.891, filtered 0.963 vs 0.867 (help, n=4),
+case-specific 1.000 both. Headers stay: no evidence that removing them helps, and the reranker
+and LLM use them as context.
+
+<!-- **D6.6 (OPEN) Hybrid RRF is not deterministic across calls.**
+Ties in fused scores (dense rank i + BM25 rank j vs j + i) reorder between calls; only RRF specs
+are affected. Metrics are taken from   1; size of the noise measured separately. -->
+
+**D6.6 RRF ties made hybrid retrieval non-deterministic -> fixed by stable_order().**
+5 identical hybrid runs: nDCG@10 0.8877-0.8931 (spread 0.0054, ~10% of the reranker effect).
+Cause: equal RRF scores (dense rank i + BM25 rank j vs j + i) returned in call-dependent order.
+Fix: sort by (score desc, point id) in HybridRetriever.search. Hybrid suites re-run after the fix.
+
+**D6.7 D5.12 confirmed: the reranker inflates other stages.**
+With MiniLM, query embedding p50 rises from ~30 to ~200 ms and Qdrant search from ~20 to ~250 ms.
+Hypothesis: ONNX thread spinning on 12 threads; P5 (--pause-s) quantifies; fix in Phase 8.
+
+**D6.8 Golden-set limitation: case-specific questions are at the ceiling.**
+All systems score nDCG@10 = 1.000 on the 7 case-specific questions (they name the case).
+They test the plumbing, not ranking; v5 should phrase them by facts, not party names.

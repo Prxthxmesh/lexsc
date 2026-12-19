@@ -145,7 +145,8 @@ def build_pool(
         if not new:
             continue
         total += len(new)
-        lines += [f"## {q.id} ({q.category}{'' if q.answerable else ', UNANSWERABLE'})", ""]
+        tag = "" if q.answerable or q.category == "unanswerable" else ", UNANSWERABLE"
+        lines += [f"## {q.id} ({q.category}{tag})", ""]
         lines.append(f"**Q:** {q.question}")
         if q.answer_keypoints:
             lines.append("**Key points:** " + "; ".join(q.answer_keypoints))
