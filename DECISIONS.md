@@ -145,11 +145,16 @@ MiniLM's sigmoid saturates at 0.996–0.999 for relevant passages, so a logit th
 better). Reranking disabled ⇒ `confident=None` ("gate not applicable" ≠ "passed").
 Control query (jaywalking fine) abstains at 0.065.
 
-**D5.10 (OPEN) Headnotes are retrievable but not citable.**
+<!-- **D5.10 (OPEN) Headnotes are retrievable but not citable.**
 Preamble/headnote chunks (~17%) dominate BM25 and score high with every reranker (bge also
 lifts the "CASE DETAILS" block), but they are written by the law reporter, not the Court, and
 have no paragraph numbers. Options for Phase 6/7: retrieval-only (never a cited source),
-down-weight, or drop. Decide by measurement.
+down-weight, or drop. Decide by measurement. -->
+
+**D5.10 (CLOSED) Headnotes: retrieval-only.** headnote suite (fp 1b2f3bcb25bf, n=27, MiniLM): keep
+and retrieval_only rank identically (nDCG@10 0.934, MRR 0.981); retrieval_only cuts the headnote
+share of cited sources 18% -> 0% with source hit@6 still 1.000. downweight (0.931, MRR 0.963, 4%)
+and drop (0.930, MRR 0.963, 0%) lose a little MRR.
 
 **D5.11 Ablations on the full corpus.**
 The GPU cache made full-corpus ablations cheap; `eval/ablation_doc_ids.txt` (200 dev-sample
@@ -164,6 +169,7 @@ docs, 100/100 years, 10 new-layout) stays for fast iteration (`--doc-ids`).
   Phase 6, grouping by case in Phase 7. Split paragraphs appear twice (para 16 ×2).
 - One-query CLI runs pay a cold start (0.5–0.8 s search); Phase 6/8 report warm p50/p95.
 
+<!--
 **D6.1 (OPEN) Oversized paragraph runs: fix before Phase 7 citations.**
 Found while curating the golden set: in 2022_10_827_902 (Mohammad Irfan) the chunks labelled
 para 24 (70 chunks) contain the text of paras 17-23 and quoted High Court paragraphs.
@@ -192,31 +198,107 @@ is not significantly better than no rerank (+0.006 ns) at 5.1 s. Gate AUROC: Min
 Rule: lowest false-answer rate with false abstain <= 10%. In-sample: 2/11 false answers (18%),
 2/27 false abstains (7%); leave-one-out 27% / 11%. The old 0.3 answered 6/11 unanswerable (55%).
 Only 11 negatives: re-calibrate once the golden set grows.
+-->
+
 <!-- 
 **D6.5 (OPEN) Context headers do not improve doc-level dense retrieval.**
 a5 (no headers) vs a2: nDCG@10 +0.008 ns, Recall@10 0.893 -> 0.941. Hypothesis: a judgment-wide
 header pulls all of its chunks together and dilutes topic. Per-category check pending; headers
 still feed the reranker and LLM context. -->
 
+<!--
 **D6.5 Context headers kept (doc-level effect not significant, category trade-off).**
 a2 (headers) vs a5 (none), dense only, n=27: nDCG@10 overall +0.008 ns in favour of no headers;
 statute 0.715 vs 0.771 (hurt), doctrine 0.874 vs 0.891, filtered 0.963 vs 0.867 (help, n=4),
 case-specific 1.000 both. Headers stay: no evidence that removing them helps, and the reranker
 and LLM use them as context.
+-->
 
 <!-- **D6.6 (OPEN) Hybrid RRF is not deterministic across calls.**
 Ties in fused scores (dense rank i + BM25 rank j vs j + i) reorder between calls; only RRF specs
 are affected. Metrics are taken from   1; size of the noise measured separately. -->
 
-**D6.6 RRF ties made hybrid retrieval non-deterministic -> fixed by stable_order().**
+<!-- **D6.6 RRF ties made hybrid retrieval non-deterministic -> fixed by stable_order().**
 5 identical hybrid runs: nDCG@10 0.8877-0.8931 (spread 0.0054, ~10% of the reranker effect).
 Cause: equal RRF scores (dense rank i + BM25 rank j vs j + i) returned in call-dependent order.
-Fix: sort by (score desc, point id) in HybridRetriever.search. Hybrid suites re-run after the fix.
+Fix: sort by (score desc, point id) in HybridRetriever.search. Hybrid suites re-run after the fix. -->
 
-**D6.7 D5.12 confirmed: the reranker inflates other stages.**
+<!--
+**D6.6 addendum.** stable_order() fixed the ordering; the remaining variation is membership: equal
+BM25 scores at the prefetch cut-off. After the fix: 0-2 questions' top-10 changed per configuration,
+mostly at candidates=50. Documented, not fixed.
+-->
+
+<!-- **D6.7 D5.12 confirmed: the reranker inflates other stages.**
 With MiniLM, query embedding p50 rises from ~30 to ~200 ms and Qdrant search from ~20 to ~250 ms.
-Hypothesis: ONNX thread spinning on 12 threads; P5 (--pause-s) quantifies; fix in Phase 8.
+Hypothesis: ONNX thread spinning on 12 threads; P5 (--pause-s) quantifies; fix in Phase 8. -->
+
+<!--
+**D6.7 (CONFIRMED, P5) Reranking causes CPU contention.** MiniLM back-to-back vs 2 s pause between
+questions: embed p50 195 -> 34 ms, search 225 -> 30 ms, rerank ~1.3-1.4 s both, total 1,770 -> 1,496 ms.
+About 0.3 s per query is contention (consistent with ONNX intra-op threads spin-waiting).
+Fix in Phase 8 (spinning off / fewer intra-op threads), then re-measure.
 
 **D6.8 Golden-set limitation: case-specific questions are at the ceiling.**
 All systems score nDCG@10 = 1.000 on the 7 case-specific questions (they name the case).
 They test the plumbing, not ranking; v5 should phrase them by facts, not party names.
+
+**D6.9 bge query instruction stays on.** dense 0.873 vs 0.855, hybrid 0.893 vs 0.869
+(MRR 0.929 vs 0.890) with it on; same direction in both modes, neither significant alone.
+
+**D6.10 RRF k: Qdrant default.** k=10: 0.887 (n.s.), k=60: 0.872 (delta -0.021*, significant).
+Small k (top ranks dominate) suits this corpus. Latencies in that run were disturbed; not used.
+
+**D6.11 Rerank candidates stay at 20.** MiniLM 50: +0.005 n.s. for rerank p50 1.39 -> 2.63 s;
+jina 50: 0.925 (worse).
+
+**D6.12 (Phase 7) Gate on ranked passages, cite body paragraphs only.** Gating only the citable
+(non-headnote) sources lowers AUROC 0.946 -> 0.933 and at 0.938 blocks 3/27 answerable (11%).
+keep and retrieval_only rank identically, so gating on ranked[:top_n] (headnotes included) while
+citing passages (headnotes excluded) keeps AUROC 0.946 and 2/11 false answers, 2/27 false abstains,
+with 0% headnote citations. Implement in RerankStage in Phase 7.
+-->
+
+**D6.1 (OPEN -> Phase 7) Paragraph-number bug.** Some paragraph-variant chunks carry the wrong para
+label (2022_10_827_902: 70 chunks labelled para 24 hold paras 17-23). 137 suspect runs in 98 docs,
+4,315/79,823 body chunks (5.4%); no numbering gap, mechanism unknown. Doc-level metrics unaffected;
+fix before citations, then re-run ablation/rerankers/headnote.
+
+**D6.2 Ablation order adapted.** Fixed chunks were embedded WITH headers, so the forward path keeps
+headers on (fixed -> paragraph -> hybrid -> rerank) and the header effect is a leave-one-out row.
+
+**D6.3 Reranker: MiniLM-L-6, 20 candidates.** nDCG@10 0.893 -> 0.934 (+0.041*), MRR 0.929 -> 0.981,
+rerank p50 1.30 s. jina-turbo ties (0.934) but slower; bge-base +0.001 ns at 5.18 s.
+
+**D6.4 Gate: MiniLM logit +2.72 (sigmoid 0.938).** Rule: lowest false-answer rate with false abstain
+<= 10%. 2/11 false answers, 2/27 false abstains; LOO 3/11, 3/27; old 0.3 answered 6/11.
+
+**D6.5 Context headers kept.** No headers vs headers (dense): +0.008 ns overall; statute 0.771 vs
+0.715, filtered 0.867 vs 0.963 (n=4). No evidence for removal; reranker/LLM use them.
+
+**D6.6 RRF ties -> stable_order().** 5 identical hybrid runs varied 0.8877-0.8931; sort by
+(score desc, point id) fixed the order. Residual: BM25 ties at the prefetch cut-off change
+membership for 0-2 questions per configuration, mostly at candidates=50. Documented.
+
+**D6.7 (CONFIRMED) Reranker-induced CPU contention.** 2 s pause: embed 195 -> 34 ms, search 225 -> 30
+ms, total 1,770 -> 1,496 ms. Fix in Phase 8 (ONNX spinning/threads), re-measure.
+
+**D6.8 Golden-set limits.** Case-specific questions name the case (1.000 for all systems); 14 pooled
+docs unjudged; n=27 answerable / 11 unanswerable. v5: fact-based case questions, more negatives.
+
+**D5.10 (CLOSED) Headnotes: retrieval-only.** Same ranking as keep (0.934 / 0.981), headnote share
+of citations 18% -> 0%, source hit@6 1.000. downweight/drop lose MRR (0.963).
+
+**D6.9 Query instruction on.** dense 0.873 vs 0.855, hybrid 0.893 vs 0.869 (same direction, ns).
+
+**D6.10 RRF k: Qdrant default.** k=10 0.887 ns, k=60 0.872 (-0.021*).
+
+**D6.11 Candidates stay 20.** MiniLM 50: +0.005 ns for 2x rerank time; jina 50: 0.925.
+
+**D6.12 (Phase 7) Gate on ranked, cite body.** Gating citable passages only: AUROC 0.946 -> 0.933,
+3/27 false abstains at 0.938. Gate on ranked[:top_n] (headnotes included), cite with
+retrieval_only: keeps 0.946 and 2/11, 2/27, with 0% headnote citations.
+
+**D6.13 Provenance.** headnote/instruction/rrf/candidates/P5 reports ran at b346b53 with
+uncommitted changes limited to DECISIONS.md and report.py (calibration column label only);
+results unaffected. Ablation/rerankers finals at a478b59.

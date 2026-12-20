@@ -174,6 +174,12 @@ def _rates(r: GateRates | None) -> str:
     return f"{fmt_pct(r.false_answer_rate)} / {fmt_pct(r.false_abstain_rate)}"
 
 
+def _current_label(reports: Sequence[CalibrationReport]) -> str:
+    """The configured gate the 'current' column was computed at (same for every row)."""
+    cur = next((c.current for c in reports if c.current is not None), None)
+    return "-" if cur is None else f"sigmoid {cur.threshold_sigmoid:.3g}"
+
+
 def calibration_table(reports: Sequence[CalibrationReport]) -> list[str]:
     header = [
         "Reranker",
@@ -182,7 +188,7 @@ def calibration_table(reports: Sequence[CalibrationReport]) -> list[str]:
         "false answer / false abstain",
         "LOO false answer / abstain",
         "answered with relevant source",
-        "at current 0.3 sigmoid",
+        f"at current gate ({_current_label(reports)})",
     ]
     rows = []
     for c in reports:
