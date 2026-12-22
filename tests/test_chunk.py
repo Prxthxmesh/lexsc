@@ -3,6 +3,7 @@
 Synthetic docs use a whitespace token counter (wc) so every budget below is exact and
 hand-checkable: a paragraph line "N. w w w ..." with k filler words has k + 1 tokens.
 Fixture tests at the bottom run the real clean_pages() on committed PDFs.
+D6.1 regression tests (chunker v3) mirror real documents named in each test.
 """
 
 from __future__ import annotations
@@ -17,7 +18,10 @@ from pathlib import Path
 import pytest
 
 from lexsc.ingest.chunk import (
+    CHUNKER_VERSION,
     MAX_NUMBER_JUMP,
+    MAX_QUOTE_CHARS,
+    MIN_TRAILING_PARAS,
     ChunkConfig,
     ChunkResult,
     chunk_document,
@@ -30,6 +34,7 @@ from lexsc.ingest.chunk import (
     page_of,
     split_by_tokens,
 )
+from lexsc.ingest.chunk import _quote_spans as quote_spans
 from lexsc.ingest.clean import CleanResult
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -433,6 +438,122 @@ def test_too_few_numbered_paragraphs_means_unnumbered():
     scan = find_paragraphs(make_clean([lines], 0), CFG)
     assert scan.pattern_index is None
     assert scan.paragraphs == ()
+
+
+# ------------------------------------------------------------- D6.1 regressions (v3)
+
+
+def test_chunker_version_bumped_for_d61():
+    assert CHUNKER_VERSION >= 3  # boundaries changed: stale chunk files must be detectable
+
+
+def test_quote_spans_pairs_marks_and_drops_unbalanced():
+    text = "a “one” b “lost c “two” d"
+    opens, closes = quote_spans(text, 0)
+    assert [text[o:c + 1] for o, c in zip(opens, closes, strict=True)] == ["“one”", "“two”"]
+    long = "“" + "x" * (MAX_QUOTE_CHARS + 1) + "”"
+    assert quote_spans(long, 0) == ((), ())
+    assert quote_spans("“a” b", 3) == ((), ())  # only text[start:] is scanned
+
+
+def test_quoted_list_before_real_paragraphs_loses():
+    # 2022_10_827_902: para 6 quotes an FIR numbered 2..24 BEFORE the real paras 7..24.
+    # v2 accepted the FIR items as paras 7..24 and labelled 70 real chunks "para 24".
+    fir = [p(n, 2, "q") for n in range(2, 25)]
+    lines = [p(n, 3) for n in range(1, 7)] + fir + [p(n, 3) for n in range(7, 30)]
+    clean = make_clean([lines], 0)
+    scan = find_paragraphs(clean, CFG)
+    assert numbers(scan) == list(range(1, 30))
+    assert clean.text[scan.paragraphs[6].start:].startswith("7. w")  # real 7, not FIR 7
+    assert all(q in para_text(clean, scan.paragraphs[5]) for q in fir)  # FIR stays in 6
+
+
+def test_quotation_marks_flag_a_seamless_continuation():
+    # 2023_12_1034_1051: a quoted judgment's paras 7..18 continue the numbering exactly
+    # and close with ”; the real 7..11 follow. Only the quotation marks tell them apart.
+    lines = ([p(n, 3) for n in range(1, 6)] + ["6. w w w “as held:"]
+             + [p(n, 2, "q") for n in range(7, 19)] + ["q.”"]
+             + [p(n, 3) for n in range(7, 12)])
+    clean = make_clean([lines], 0)
+    scan = find_paragraphs(clean, CFG)
+    assert numbers(scan) == list(range(1, 12))
+    assert clean.text[scan.paragraphs[6].start:].startswith("7. w")
+
+
+def test_quoted_jump_ahead_is_skipped():
+    # 2022_12_97_116: quoted paras 57..65 sat between the real 7 and 8.
+    lines = [p(n, 3) for n in range(1, 8)] + [p(n, 2, "q") for n in range(57, 66)] \
+        + [p(8, 3)]
+    assert numbers(find_paragraphs(make_clean([lines], 0), CFG)) == list(range(1, 9))
+
+
+def test_trailing_opinion_without_author_line_is_split():
+    # 2022_12_391_481: "... Lordship Ajay Rastogi, J. While I concur ..." then 2..20.
+    lines = ([p(n, 3) for n in range(1, 53)] + ["Lordship X, J. While I concur"]
+             + [p(n, 3) for n in range(2, 21)] + ["Appeal dismissed."])
+    clean = make_clean([lines], 0)
+    scan = find_paragraphs(clean, CFG)
+    assert scan.n_opinions == 2
+    assert [x.number for x in scan.paragraphs if x.opinion_index == 1] == list(range(2, 21))
+    last_main = [x for x in scan.paragraphs if x.opinion_index == 0][-1]
+    assert last_main.number == 52
+    assert "\n2. w" not in para_text(clean, last_main)  # opinion 2 starts there
+
+
+def test_short_trailing_opinion_after_author_line_starts_at_that_line():
+    # 2022_17_236_262 / 2023_16_1209_1524: "NAME, J." then an unnumbered or glued "1."
+    lines = ([p(n, 3) for n in range(1, 11)]
+             + ["J. K. MAHESHWARI, J.", "Leave granted.", "1.This glued opening"]
+             + [p(n, 3) for n in range(2, 7)])
+    clean = make_clean([lines], 0)
+    scan = find_paragraphs(clean, CFG)
+    assert scan.n_opinions == 2
+    second = next(x for x in scan.paragraphs if x.opinion_index == 1)
+    assert second.number == 2
+    assert clean.text[second.start:].startswith("J. K. MAHESHWARI, J.\nLeave granted.")
+    result = run(clean)
+    assert_invariants(clean, result, HEADER)
+    assert all("MAHESHWARI" not in c.text for c in result.chunks if c.opinion_index == 0)
+
+
+def test_final_directions_list_is_not_an_opinion():
+    # The common false positive for R5b: "We direct: 1. ... 7." at the very end.
+    lines = ([p(n, 3) for n in range(1, 20)] + ["20. We direct:"]
+             + [p(n, 2, "d") for n in range(1, MIN_TRAILING_PARAS - 2)] + ["Ordered."])
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert scan.n_opinions == 1
+    assert numbers(scan) == list(range(1, 21))
+
+
+def test_long_list_followed_by_more_text_is_not_an_opinion():
+    # Coverage rule: a 12-item list inside the last paragraph, then pages of prose.
+    lines = ([p(n, 3) for n in range(1, 20)] + ["20. We direct:"]
+             + [p(n, 2, "d") for n in range(1, 13)] + ["more text here"] * 40)
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert scan.n_opinions == 1
+
+
+def test_annexure_after_last_paragraph_becomes_window_chunks():
+    # 2022_6_1_381: 306 chunks of SIT charts were labelled "para 92".
+    lines = [p(n, 3) for n in range(1, 6)] + ["ANNEXURE-D", "FAX MESSAGE"] \
+        + [p(n, 2, "a") for n in range(1, 4)]
+    clean = make_clean([lines], 0)
+    scan = find_paragraphs(clean, CFG)
+    assert numbers(scan) == [1, 2, 3, 4, 5]
+    assert scan.tail_start == clean.text.index("ANNEXURE-D")
+    assert scan.paragraphs[-1].end == scan.tail_start
+    result = run(clean)
+    tail = [c for c in result.chunks if c.char_start >= scan.tail_start]
+    assert tail and all(c.method == "window" and c.para_start is None for c in tail)
+    assert "FAX MESSAGE" in tail[0].text
+    assert_invariants(clean, result, HEADER)
+
+
+def test_mixed_case_annexure_reference_is_not_a_cut():
+    lines = [p(n, 3) for n in range(1, 4)] + ["Annexure P-3 was relied upon.", p(4, 3)]
+    scan = find_paragraphs(make_clean([lines], 0), CFG)
+    assert scan.tail_start is None
+    assert numbers(scan) == [1, 2, 3, 4]
 
 
 # ----------------------------------------------------------------------- split_by_tokens

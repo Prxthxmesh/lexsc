@@ -28,10 +28,36 @@ from lexsc.ingest.clean import CleanResult
 CountTokens = Callable[[str], int]
 
 # Paragraph chain scoring (see _best_chain). Integers keep tie-breaking exact.
-PARA_GAIN = 2  # an accepted paragraph number
+PARA_GAIN = 3  # an accepted paragraph number (v3: was 2; a quote must be >3x
+#   longer than the real run it shadows to win, 2023_12_1034_1051)
 QUOTED_GAIN = 1  # a candidate inside a quoted run that restarted at "1."
 GAP_COST = 1  # per skipped number ("4.The" glued in the source never matches)
 MAX_NUMBER_JUMP = 50  # larger jumps are never paragraph steps ("36." -> "112.")
+
+# Quoted-run detection (R6, D6.1). The "trusted" number is the last paragraph number
+# that continued the judgment's own sequence; it may only step forward by 1 or 2 (one
+# glued "4.The" never matches). A candidate at or below it, or jumping further ahead,
+# starts a quoted run; numbers continuing that run stay quoted (2022_10_827_902: an FIR
+# quoted inside para 6 numbered 2..24 came BEFORE the real paras 7..24 and won the tie).
+MAX_TRUSTED_STEP = 2
+
+# “...” quotations: a numbered line inside one is quoted text. A span longer than this
+# is treated as an unbalanced quote (a ” lost in the PDF) and ignored.
+MAX_QUOTE_CHARS = 50_000
+QUOTE_MARK = re.compile("[“”]")
+
+# Trailing opinion (R5b, D6.1). A second opinion / order whose "1." is glued, unnumbered
+# or has no recognisable author line (2022_12_391_481, 2022_2_925_960, 2023_6_590_600)
+# continues AFTER the main chain ended, as its own run starting at 1 or 2. Quoted lists
+# inside the last paragraph (final directions, bail factors) are shorter and are
+# followed by more unnumbered text, hence the length and coverage tests.
+MIN_TRAILING_PARAS = 10  # without an author line; with one, cfg.min_numbered_paras
+MAX_TRAILING_START = 2
+TRAILING_COVERAGE = 0.5  # (first -> last paragraph line) / (first line -> end of text)
+
+# An annexure after the last paragraph is not part of it (R8; 2022_6_1_381: 306 chunks
+# of SIT charts labelled "para 92"). Upper-case heading only: "Annexure P-3" is a cite.
+ANNEXURE_LINE = re.compile(r"^ANNEXURE\b")
 
 # A line naming the opinion's author right before its "1.": "SANJAY KAROL, J." /
 # "DR. DHANANJAYA Y CHANDRACHUD, CJI". Signature lines ("....J.", "(M. R. SHAH)") and
@@ -69,7 +95,7 @@ _ABBREVIATIONS = {"v.", "vs.", "no.", "nos.", "rs.", "mr.", "mrs.", "ms.", "dr."
 
 # Bump when chunk boundaries change for the same input; the pipeline writes it into
 # every record so stale chunk files / index points can be detected.
-CHUNKER_VERSION = 2
+CHUNKER_VERSION = 3  # v3: D6.1 quoted runs, trailing opinions, annexures
 
 STRATEGIES = ("paragraph", "fixed")
 
@@ -121,8 +147,9 @@ class Paragraph:
     """One numbered paragraph of the judgment body, as a span of CleanResult.text.
 
     Spans are contiguous: start = start of the numbered line (the FIRST paragraph starts
-    at body_start, so the lead-in "JUDGMENT" / author line belongs to it); end = start of
-    the next accepted paragraph, or len(text) for the last one.
+    at body_start, so the lead-in "JUDGMENT" / author line belongs to it; the first
+    paragraph of a later opinion starts at its "NAME, J." line if there is one); end =
+    start of the next accepted paragraph, or the annexure / len(text) for the last one.
     """
 
     number: int
@@ -137,6 +164,7 @@ class ParagraphScan:
     pattern_index: int | None  # 0 = primary, 1.. = fallbacks[i-1], None = unnumbered
     n_skipped: int = 0  # regex matches NOT accepted (quotes, strays): a quality signal
     lead_in_end: int = 0  # offset of paragraph 1's own numbered line (lead-in = before it)
+    tail_start: int | None = None  # annexure after the last paragraph (R8), else None
 
     @property
     def n_opinions(self) -> int:
@@ -217,6 +245,37 @@ def _trim(text: str, start: int, end: int) -> tuple[int, int]:
 
 # ------------------------------------------------------------------ paragraph detection
 
+QuoteSpans = tuple[tuple[int, ...], tuple[int, ...]]  # (opens, closes), parallel + sorted
+
+
+def _quote_spans(text: str, start: int) -> QuoteSpans:
+    """“...” quotations in text[start:] as parallel sorted (opens, closes).
+
+    A new “ while one is open discards the unclosed one, and a span longer than
+    MAX_QUOTE_CHARS is dropped: a ” lost in the PDF must not swallow the rest of the
+    judgment. Nested “ inside “ keeps only the inner span. Both failure modes just leave
+    text unmarked, which is safe: a quote flag only LOWERS a candidate's score.
+    """
+    opens: list[int] = []
+    closes: list[int] = []
+    open_at: int | None = None
+    for m in QUOTE_MARK.finditer(text, start):
+        if m.group() == "“":
+            open_at = m.start()
+        elif open_at is not None:
+            if m.start() - open_at <= MAX_QUOTE_CHARS:
+                opens.append(open_at)
+                closes.append(m.start())
+            open_at = None
+    return tuple(opens), tuple(closes)
+
+
+def _in_quote(offset: int, spans: QuoteSpans) -> bool:
+    opens, closes = spans
+    i = bisect_right(opens, offset) - 1
+    return i >= 0 and offset < closes[i]
+
+
 
 @dataclass(frozen=True)
 class _Candidate:
@@ -226,6 +285,7 @@ class _Candidate:
     number: int
     author: str | None  # effective running-header author of its page
     after_author_line: bool  # a "NAME, J." line sits just above it (opinion-start signal)
+    in_quote: bool = False  # its line starts inside a “...” quotation
 
 
 def _body_lines(text: str, body_start: int) -> Iterator[tuple[int, str]]:
@@ -238,7 +298,7 @@ def _body_lines(text: str, body_start: int) -> Iterator[tuple[int, str]]:
 
 def _candidates(clean: CleanResult, pattern: re.Pattern[str],
                 lines: Sequence[tuple[int, str]], authors: Sequence[str | None],
-                *, is_fallback: bool) -> list[_Candidate]:
+                spans: QuoteSpans, *, is_fallback: bool) -> list[_Candidate]:
     out: list[_Candidate] = []
     prev_line = -1  # line index of the previous candidate
     for idx, (offset, line) in enumerate(lines):
@@ -255,6 +315,7 @@ def _candidates(clean: CleanResult, pattern: re.Pattern[str],
             number=int(match.group(1)),
             author=authors[page - 1] if page <= len(authors) else None,
             after_author_line=any(AUTHOR_LINE.match(text) for _, text in window),
+            in_quote=_in_quote(offset, spans),
         ))
         prev_line = idx
     return out
@@ -285,17 +346,33 @@ def _split_opinions(cands: Sequence[_Candidate]) -> list[list[_Candidate]]:
 
 
 def _quoted_flags(segment: Sequence[_Candidate]) -> list[bool]:
-    """R6: inside one opinion, a later "1." begins a quoted run (1, 2, 3, ...).
-    Run members are not forbidden, only scored lower by _best_chain."""
+    """R6: which candidates look quoted. Flags are not prohibitions: _best_chain only
+    scores them lower (QUOTED_GAIN), so a wrong flag can cost a tie, never a paragraph
+    that has no competitor.
+
+    - A line inside a “...” quotation is quoted.
+    - Otherwise walk the numbers keeping `trusted`, the last number that continued the
+      judgment's own sequence (steps of 1..MAX_TRUSTED_STEP). A number at or below it
+      (a restart: "1." after para 12, or "2." after para 6) or jumping further ahead
+      ("57." after para 7) starts a quoted run, and numbers continuing that run stay
+      quoted even past `trusted` (the FIR items 2..24 inside para 6). Quoted candidates
+      never move `trusted`, so the real "7." after the quote is trusted again.
+    """
     flags = [False] * len(segment)
+    trusted: int | None = None
     run_last: int | None = None
     for i, c in enumerate(segment):
-        if i > 0 and c.number == 1:
-            run_last, flags[i] = 1, True
-        elif run_last is not None and c.number == run_last + 1:
-            run_last, flags[i] = c.number, True
+        if c.in_quote:
+            flags[i], run_last = True, None  # a “...” block ends any unquoted run
+            continue
+        if run_last is not None and c.number == run_last + 1:
+            flags[i], run_last = True, c.number
+            continue
+        run_last = None
+        if trusted is None or trusted < c.number <= trusted + MAX_TRUSTED_STEP:
+            trusted = c.number
         else:
-            run_last = None
+            flags[i], run_last = True, c.number
     return flags
 
 
@@ -342,10 +419,13 @@ Accepted = list[tuple[int, int, int]]  # (offset, number, opinion_index)
 
 def _scan_pattern(clean: CleanResult, pattern: re.Pattern[str],
                   lines: Sequence[tuple[int, str]], authors: Sequence[str | None],
-                  cfg: ChunkConfig, *, is_fallback: bool) -> tuple[Accepted, int]:
+                  cfg: ChunkConfig, spans: QuoteSpans, tail_marks: Sequence[int],
+                  *, is_fallback: bool) -> tuple[Accepted, int]:
     """Best paragraph chain for ONE pattern -> (accepted, n_skipped candidates)."""
-    cands = _candidates(clean, pattern, lines, authors, is_fallback=is_fallback)
+    cands = _candidates(clean, pattern, lines, authors, spans, is_fallback=is_fallback)
     segments = _merge_false_opinions(_split_opinions(cands))
+    segments = _split_trailing_opinions(segments, len(clean.text), tail_marks,
+                                        cfg.min_numbered_paras)
     chains = [[segment[i] for i in _best_chain(segment)] for segment in segments]
     chains = _drop_noise_opinions(chains, segments, clean.text, cfg.min_numbered_paras)
     accepted: Accepted = [(c.offset, c.number, opinion)
@@ -366,6 +446,54 @@ def _merge_false_opinions(segments: list[list[_Candidate]]) -> list[list[_Candid
             segments[k - 1] = segments[k - 1] + segments[k]
             del segments[k]  # re-check the merged segment's successor at the same k
     return segments
+
+
+def _trailing_cut(segment: Sequence[_Candidate], end: int, tail_marks: Sequence[int],
+                  min_paras: int) -> int | None:
+    """Index in `segment` where a trailing opinion starts (R5b), or None.
+
+    Looks only at candidates AFTER the segment's best chain and before `end` (next
+    segment, or an annexure after the chain). Their own best chain must start at 1 or
+    2, have MIN_TRAILING_PARAS paragraphs (min_paras right after a "NAME, J." line) and
+    run through at least TRAILING_COVERAGE of the remaining text.
+    """
+    chain = _best_chain(segment)
+    if not chain:
+        return None
+    last = chain[-1]
+    after = segment[last].offset
+    end = min([end, *(m for m in tail_marks if m > after)])
+    rest = [c for c in segment[last + 1:] if c.offset < end]  # a prefix of the tail
+    sub = _best_chain(rest)
+    if not sub:
+        return None
+    first, final = rest[sub[0]], rest[sub[-1]]
+    needed = min_paras if first.after_author_line else MIN_TRAILING_PARAS
+    if first.number > MAX_TRAILING_START or len(sub) < needed:
+        return None
+    if final.offset - first.offset < TRAILING_COVERAGE * (end - first.offset):
+        return None
+    return last + 1 + sub[0]
+
+
+def _split_trailing_opinions(segments: list[list[_Candidate]], text_end: int,
+                             tail_marks: Sequence[int],
+                             min_paras: int) -> list[list[_Candidate]]:
+    """Cut every trailing opinion off its segment (repeatedly: a third opinion can
+    trail the second). Runs AFTER _merge_false_opinions: the new segment starts at its
+    own chain's first candidate, so it would survive that check anyway."""
+    out: list[list[_Candidate]] = []
+    pending = list(segments)
+    while pending:
+        segment = pending.pop(0)
+        end = pending[0][0].offset if pending and pending[0] else text_end
+        cut = _trailing_cut(segment, end, tail_marks, min_paras)
+        if cut is None:
+            out.append(segment)
+        else:
+            out.append(segment[:cut])
+            pending.insert(0, segment[cut:])
+    return out
 
 
 def _drop_noise_opinions(chains: list[list[_Candidate]], segments: list[list[_Candidate]],
@@ -430,28 +558,62 @@ def find_paragraphs(clean: CleanResult, cfg: ChunkConfig) -> ParagraphScan:
       R4  Strays / quoted copies lose to the real sequence (global best chain).
       R5  A "1." after a "NAME, J." line, or under a new page author, starts a new
           opinion; chunks never cross opinions.
-      R6  Other restarts at "1." are quoted runs: scored lower, normally skipped.
+      R5b After the main chain ends, a long run starting at 1 or 2 is a further
+          opinion or order even without an author line (_trailing_cut).
+      R6  Quoted candidates (inside “...”, or a run that restarts at/below the trusted
+          number or jumps ahead of it) are scored lower, normally skipped.
       R7  First paragraph starts at body_start; each ends where the next one starts;
           the last ends at len(clean.text).
+      R8  An ANNEXURE heading after the last paragraph ends it (tail_start).
+      R9  A later opinion's first paragraph starts at its "NAME, J." line, if any.
     """
     text = clean.text
     authors = effective_authors(clean.page_authors)
     lines = list(_body_lines(text, clean.body_start))  # R1: body only
     patterns = (cfg.paragraph, *cfg.paragraph_fallbacks)
+    spans = _quote_spans(text, clean.body_start)
+    tail_marks = tuple(offset for offset, line in lines if ANNEXURE_LINE.match(line))
 
-    results = [_scan_pattern(clean, pattern, lines, authors, cfg, is_fallback=i > 0)
+    results = [_scan_pattern(clean, pattern, lines, authors, cfg, spans, tail_marks,
+                             is_fallback=i > 0)
                for i, pattern in enumerate(patterns)]
     best = _choose_pattern(results, cfg.min_numbered_paras)
     if best is None:
         return ParagraphScan((), None)
-    pattern_index = best
     accepted, n_skipped = results[best]
-    paragraphs = []
-    for i, (offset, number, opinion) in enumerate(accepted):
-        start = clean.body_start if i == 0 else offset  # R7: lead-in joins para 1
-        end = accepted[i + 1][0] if i + 1 < len(accepted) else len(text)
-        paragraphs.append(Paragraph(number, start, end, opinion))
-    return ParagraphScan(tuple(paragraphs), pattern_index, n_skipped, accepted[0][0])
+    starts = _paragraph_starts(accepted, lines, clean.body_start)
+    tail = next((m for m in tail_marks if m > accepted[-1][0]), None)  # R8
+    ends = [*starts[1:], len(text) if tail is None else tail]
+    paragraphs = tuple(
+        Paragraph(number, start, end, opinion)
+        for (_, number, opinion), start, end in zip(accepted, starts, ends, strict=True)
+    )
+    return ParagraphScan(paragraphs, best, n_skipped, accepted[0][0], tail)
+
+
+def _paragraph_starts(accepted: Accepted, lines: Sequence[tuple[int, str]],
+                      body_start: int) -> list[int]:
+    """Start offset of every accepted paragraph (R7 + R9).
+
+    Para 1 starts at body_start (the lead-in joins it). The first paragraph of every
+    later opinion starts at the LAST "NAME, J." line between the previous paragraph's
+    line and its own, so the author line and an unnumbered opening ("1.This ..." glued)
+    belong to the new opinion, not to the previous opinion's last paragraph.
+    """
+    line_index = {offset: i for i, (offset, _) in enumerate(lines)}
+    starts: list[int] = []
+    for i, (offset, _, opinion) in enumerate(accepted):
+        start = offset
+        if i == 0:
+            start = body_start
+        elif opinion != accepted[i - 1][2]:
+            floor = line_index[accepted[i - 1][0]] + 1
+            for j in range(line_index[offset] - 1, floor - 1, -1):
+                if AUTHOR_LINE.match(lines[j][1]):
+                    start = lines[j][0]
+                    break
+        starts.append(start)
+    return starts
 
 
 # ----------------------------------------------------------------------- token windows
@@ -679,6 +841,12 @@ def chunk_paragraphs(
                 out.add("paragraph", spans[first][0], spans[last][1],
                         para_start=paras[first].number, para_end=paras[last].number,
                         opinion_index=opinion)
+
+    # 3. Annexure after the last paragraph (R8): windows with NO paragraph number, so
+    #    it is searchable but never cited as the last paragraph.
+    if scan.tail_start is not None:
+        for s, e in windows(scan.tail_start, len(text)):
+            out.add("window", s, e)
 
     return ChunkResult(tuple(out.chunks), scan)
 
