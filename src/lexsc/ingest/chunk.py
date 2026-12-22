@@ -352,27 +352,38 @@ def _quoted_flags(segment: Sequence[_Candidate]) -> list[bool]:
 
     - A line inside a “...” quotation is quoted.
     - Otherwise walk the numbers keeping `trusted`, the last number that continued the
-      judgment's own sequence (steps of 1..MAX_TRUSTED_STEP). A number at or below it
-      (a restart: "1." after para 12, or "2." after para 6) or jumping further ahead
-      ("57." after para 7) starts a quoted run, and numbers continuing that run stay
-      quoted even past `trusted` (the FIR items 2..24 inside para 6). Quoted candidates
-      never move `trusted`, so the real "7." after the quote is trusted again.
+      judgment's own sequence (steps of 1..MAX_TRUSTED_STEP). Any other number opens a
+      run of consecutive numbers (2, 3, 4, ...); run members never move `trusted`.
+    - A run that JUMPS AHEAD of `trusted` ("57." after para 7) is quoted.
+    - A run that RESTARTS at or below `trusted` is quoted only with evidence: it starts
+      at "1." (a quoted list) or climbs past `trusted` (2022_10_827_902: FIR items 2..24
+      after para 6). A restart that stays at or below `trusted` is ambiguous and left
+      to the chain (2023_4_289_323: stray "4." and "6." walked `trusted` to 6, and the
+      REAL 3..6 that followed must not be penalised).
     """
     flags = [False] * len(segment)
+    runs: list[tuple[list[int], int | None]] = []  # (members, trusted if a restart)
     trusted: int | None = None
-    run_last: int | None = None
+    current: list[int] | None = None
     for i, c in enumerate(segment):
         if c.in_quote:
-            flags[i], run_last = True, None  # a “...” block ends any unquoted run
+            flags[i], current = True, None  # a “...” block ends any unquoted run
             continue
-        if run_last is not None and c.number == run_last + 1:
-            flags[i], run_last = True, c.number
+        if current is not None and c.number == segment[current[-1]].number + 1:
+            current.append(i)
             continue
-        run_last = None
+        current = None
         if trusted is None or trusted < c.number <= trusted + MAX_TRUSTED_STEP:
             trusted = c.number
         else:
-            flags[i], run_last = True, c.number
+            current = [i]
+            runs.append((current, trusted if c.number <= trusted else None))
+    for members, opened_at in runs:
+        numbers = [segment[k].number for k in members]
+        ambiguous = opened_at is not None and numbers[0] != 1 and max(numbers) <= opened_at
+        if not ambiguous:
+            for k in members:
+                flags[k] = True
     return flags
 
 

@@ -487,6 +487,20 @@ def test_quoted_jump_ahead_is_skipped():
     assert numbers(find_paragraphs(make_clean([lines], 0), CFG)) == list(range(1, 9))
 
 
+def test_stray_numbers_do_not_poison_the_trusted_number():
+    # 2023_4_289_323: quoted rule items "4." and "6." (no quotation marks) came before
+    # the real 3..6. v3.0 let them walk `trusted` to 6, flagged the real 3..6 and the
+    # primary chain lost to a fallback pattern; the real numbering is 1..8.
+    lines = ([p(1, 3), p(2, 3), p(4, 2, "r"), p(6, 2, "r")]
+             + [p(n, 3) for n in range(3, 7)]
+             + [p(n, 2, "r") for n in (4, 6, 5, 6, 43, 44)] + [p(7, 3), p(8, 3)])
+    clean = make_clean([lines], 0)
+    scan = find_paragraphs(clean, CFG)
+    assert scan.pattern_index == 0
+    assert numbers(scan) == list(range(1, 9))
+    assert clean.text[scan.paragraphs[2].start:].startswith("3. w")
+
+
 def test_trailing_opinion_without_author_line_is_split():
     # 2022_12_391_481: "... Lordship Ajay Rastogi, J. While I concur ..." then 2..20.
     lines = ([p(n, 3) for n in range(1, 53)] + ["Lordship X, J. While I concur"]
