@@ -12,6 +12,12 @@ pool   runs the suites once (no timing) and writes a judging sheet: for every qu
 apply  reads your marks from that sheet ([r] relevant, [n] not relevant, [ ] skip) and
        updates eval/golden_set.jsonl (atomic write, validated, fingerprint printed).
 
+Provenance: every report's meta stamps git sha, golden fingerprint AND, per chunk variant
+used, a chunk fingerprint (sha256 of the variant's JSONL files), the chunk count and the
+chunker_version found IN the data. A count that differs from the collection's point count is
+flagged: the index is stale. Phase 6 (chunker v2) and Phase 7 (v3) reports share the golden
+fingerprint, so this is what keeps them from being compared as like for like (D6.1).
+
 Timing protocol: models load once; each spec first answers `warmup` questions untimed (ONNX
 sessions allocate buffers on the first call), then every question `repeats` times. Stage times
 come from the retriever (embed, search) and the rerank stage; `total` is wall time around both.
@@ -24,13 +30,14 @@ embedders, OverlapReranker and QdrantClient(':memory:').
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import platform
 import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -86,6 +93,47 @@ def search_filters(q: GoldenQuestion, spec: ExperimentSpec) -> SearchFilters:
         judges=tuple(f.judges) if f else (),
         exclude_methods=HEADNOTE_METHODS if spec.headnote == "drop" else (),
     )
+
+
+def chunk_fingerprints(chunks_dir: Path, variants: Iterable[str]) -> dict[str, dict]:
+    """variant -> {"fp", "chunks", "chunker_version"} for <chunks_dir>/<variant>/year=*.jsonl.
+
+    fp = first 12 hex of sha256 over (file name + raw bytes) of every year file, in name
+    order: any re-chunk, header change or new year changes it. chunker_version is read from
+    the DATA (each file's first record), not from the code, because the index is built from
+    files that may predate the current chunk.py. Missing variant -> fp "missing".
+    """
+    out: dict[str, dict] = {}
+    for variant in sorted(set(variants)):
+        files = sorted((chunks_dir / variant).glob("year=*.jsonl"))
+        digest, n, versions = hashlib.sha256(), 0, set()
+        for path in files:
+            digest.update(path.name.encode())
+            with path.open("rb") as fh:
+                for i, line in enumerate(fh):
+                    digest.update(line)
+                    n += bool(line.strip())
+                    if i == 0 and line.strip():
+                        versions.add(json.loads(line).get("chunker_version"))
+        out[variant] = {
+            "fp": digest.hexdigest()[:12] if files else "missing",
+            "chunks": n,
+            "chunker_version": sorted(v for v in versions if v is not None),
+        }
+    return out
+
+
+def format_chunk_meta(prints: dict[str, dict], points: dict[str, int | None]) -> str:
+    """One meta line. `points` = variant -> points in its collection (None = unknown)."""
+    parts = []
+    for variant, info in prints.items():
+        versions = "/".join(f"v{v}" for v in info["chunker_version"]) or "v?"
+        part = f"{variant} {versions} fp={info['fp']} ({info['chunks']:,} chunks)"
+        have = points.get(variant)
+        if have is not None and have != info["chunks"]:
+            part += f" STALE INDEX: collection has {have:,} points"
+        parts.append(part)
+    return "; ".join(parts)
 
 
 def stage_policy(spec: ExperimentSpec) -> str:
@@ -344,6 +392,8 @@ class Runner:
                         "mode_used": hits.mode,
                         "notes": list(hits.notes),
                         "best_logit": rr.best_logit,
+                        "confident": rr.confident,
+                        "abstain_reason": rr.abstain_reason,
                         "sources": [
                             {
                                 "doc_id": p.candidate.doc_id,
@@ -466,6 +516,7 @@ def build_meta(
     golden_path: Path,
     counts: dict[str, object],
     args: argparse.Namespace,
+    specs: Sequence[ExperimentSpec] = (),
 ) -> dict[str, object]:
     try:
         qdrant_version = runner.client.info().version
@@ -478,6 +529,13 @@ def build_meta(
         else f" | SUBSET: first {len(questions)} of {len(golden_all)} (--limit)"
     )
     e = settings.embedding
+    variants = {spec.variant for spec in specs}
+    prints = chunk_fingerprints(Path(settings.data.chunks_dir), variants)
+    points = {}
+    for spec in specs:
+        value = counts.get(runner.collection(spec))
+        points[spec.variant] = value if isinstance(value, int) else None
+    r = settings.rerank
     return {
         "date": datetime.now().isoformat(timespec="seconds"),
         "git": git_state(),
@@ -489,7 +547,9 @@ def build_meta(
         "collections": ", ".join(f"{k}={v:,}" for k, v in counts.items()),
         "embedding": f"{e.dense_model} + {e.sparse_model}, threads={e.threads}",
         "timing": f"warmup {args.warmup} q, repeats {args.repeats}, pause {args.pause_s}s",
-        "gate_current": f"min_rerank_score={settings.gate.min_rerank_score} (sigmoid)",
+        "chunks": format_chunk_meta(prints, points) or "n/a",
+        "gate_current": f"min_rerank_score={settings.gate.min_rerank_score} (sigmoid), "
+        f"pool ranked[:top_n] incl. headnotes (D6.12), settings headnote={r.headnote}",
         "machine": f"{platform.platform()} | {platform.processor() or '?'} | "
         f"Python {platform.python_version()}",
     }
@@ -567,7 +627,7 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
                 runner, select_specs(suite, args.only), questions, strict=not args.fake
             )
             meta = build_meta(
-                settings, runner, questions, golden_all, Path(args.golden), counts, args
+                settings, runner, questions, golden_all, Path(args.golden), counts, args, specs
             )
             runs: list[SpecRun] = []
             print(f"[{suite}] {len(specs)} specs x {len(questions)} questions")
