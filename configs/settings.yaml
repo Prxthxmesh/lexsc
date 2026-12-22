@@ -112,13 +112,20 @@ rerank:
   top_n: 6                       # passages sent to the LLM
   batch_size: 16
   include_header: true           # score "header\n\ntext" (same input as embedding); ablate
+  # Headnotes = SCR's editorial summary (method "preamble"). retrieval_only (D6.12): ranked
+  # and counted by the gate (they show a relevant judgment exists), never cited (not the
+  # Court's words). keep | retrieval_only | downweight | drop (drop = filtered at search).
+  headnote: retrieval_only
+  headnote_penalty: 2.0          # logits subtracted from headnotes; "downweight" only
 
 # --- Confidence gate / abstention (Phase 5–7) -----------------------------------
 gate:
   # Scores are sigmoid(cross-encoder logit), i.e. 0..1. Logit scales differ per model, so
   # this threshold belongs to rerank.model: changing the model => recalibrate.
-  # PLACEHOLDER — calibrated on the golden set in Phase 6. Not a tuned value.
-  min_rerank_score: 0.938        # MiniLM logit +2.72, calibrated on golden fp 1b2f3bcb25bf
+  # Judged on rerank's gate pool = ranked[:top_n], headnotes included (D6.12).
+  # Calibrated in Phase 6 (MiniLM logit +2.72, golden fp 1b2f3bcb25bf, chunker v2).
+  # RECALIBRATE after the chunker-v3 re-index (D6.1) before quoting abstention numbers.
+  min_rerank_score: 0.938
   min_sources: 1                 # confident <=> >= this many passages count;
                                  # must be <= rerank.top_n (validated in config.py)
 

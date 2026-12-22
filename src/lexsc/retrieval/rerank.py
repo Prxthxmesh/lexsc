@@ -1,4 +1,4 @@
-"""Cross-encoder reranking + confidence gate (Phase 5, + headnote policies in Phase 6).
+"""Cross-encoder reranking + confidence gate (Phase 5; headnote policies Phase 6; D6.12).
 
     hybrid.py top_k (50) -> first `candidates` (20) -> cross-encoder -> best `top_n` (6)
                                                                      -> gate: confident?
@@ -23,7 +23,8 @@ recalibrate gate.min_rerank_score (Phase 6).
 rerank.enabled = false (ablation arm): retrieval order is kept, scores are None and
 `confident` is None, i.e. "gate not applicable" - Phase 7 then answers without abstaining.
 
-Headnote policies (D5.10; headnote = payload method "preamble"), default "keep":
+Headnote policies (D5.10; headnote = payload method "preamble"); settings default
+retrieval_only (D6.12), constructor default "keep" (keeps unit tests policy-neutral):
     keep            headnotes compete like any chunk.
     retrieval_only  headnotes are ranked (they still lift their judgment) but never become
                     sources: `passages` skips them. `ranked` still contains them.
@@ -31,8 +32,15 @@ Headnote policies (D5.10; headnote = payload method "preamble"), default "keep":
     drop            nothing to do here: hybrid.SearchFilters(exclude_methods=("preamble",))
                     removes them at search time.
 RerankResult.ranked = every scored candidate, best first (Phase 6 metrics rank docs over it);
-RerankResult.passages = the top_n sources after the policy (what Phase 7 cites and the gate
-judges).
+RerankResult.passages = the top_n sources after the policy (what Phase 7 cites).
+
+Gate pool (D6.12, Phase 7): the gate judges ranked[:top_n] - headnotes INCLUDED - not the
+citable passages. A headnote that matches the question is real evidence that the judgment is
+relevant (Phase 6: gating on it keeps AUROC 0.946, 2/11 false answers, 2/27 false abstains),
+but it is the reporter's summary, not the Court's words, so it is never cited. If the gate
+passes and no body passage survives the policy, the stage still abstains
+(abstain_reason "no_citable_passage"): Phase 7 must never answer without a citable source.
+Default policy is now settings.rerank.headnote = retrieval_only.
 
 CLI:
     uv run python -m lexsc.retrieval.rerank "Can a conviction rest solely on a dying
@@ -59,6 +67,9 @@ if TYPE_CHECKING:
 
 
 HeadnotePolicy = Literal["keep", "retrieval_only", "downweight", "drop"]
+# Why a stage abstained: no passage cleared the threshold, or the gate passed on headnotes
+# alone and nothing citable is left (D6.12). Phase 7 reports it with the abstention.
+AbstainReason = Literal["below_threshold", "no_citable_passage"]
 HEADNOTE_POLICIES: tuple[HeadnotePolicy, ...] = ("keep", "retrieval_only", "downweight", "drop")
 
 
@@ -164,16 +175,19 @@ class RerankResult:
     n_scored: int  # pairs actually sent to the cross-encoder
     timings_ms: dict[str, float] = field(default_factory=dict)
     ranked: list[RankedPassage] = field(default_factory=list)  # all scored, best first
+    gate_pool: list[RankedPassage] = field(default_factory=list)  # what the gate judged
+    abstain_reason: AbstainReason | None = None  # set iff confident is False
 
     @property
     def best_score(self) -> float | None:
-        scores = [p.score for p in self.passages if p.score is not None]
+        """Best score in the gate pool: the value compared with gate.min_rerank_score."""
+        scores = [p.score for p in self.gate_pool if p.score is not None]
         return max(scores) if scores else None
 
     @property
     def best_logit(self) -> float | None:
-        """Best (adjusted) logit among the sources: the value the gate is calibrated on."""
-        logits = [p.adjusted_logit for p in self.passages if p.adjusted_logit is not None]
+        """Best (adjusted) logit in the gate pool: the value calibrate.py sweeps."""
+        logits = [p.adjusted_logit for p in self.gate_pool if p.adjusted_logit is not None]
         return max(logits) if logits else None
 
 
@@ -229,8 +243,10 @@ class RerankStage:
 
     @classmethod
     def from_settings(
-        cls, settings: Settings, *, reranker: Reranker | None = None, fake: bool = False
+        cls, settings: Settings, *, reranker: Reranker | None = None, fake: bool = False,
+        headnote: HeadnotePolicy | None = None,
     ) -> RerankStage:
+        """`headnote` overrides settings.rerank.headnote (experiments compare policies)."""
         r, g = settings.rerank, settings.gate
         if reranker is None and r.enabled:
             reranker = OverlapReranker() if fake else FastEmbedReranker.load(
@@ -239,7 +255,8 @@ class RerankStage:
             )
         return cls(reranker, enabled=r.enabled, candidates=r.candidates, top_n=r.top_n,
                    include_header=r.include_header, min_score=g.min_rerank_score,
-                   min_sources=g.min_sources)
+                   min_sources=g.min_sources, headnote=headnote or r.headnote,
+                   headnote_penalty=r.headnote_penalty)
 
     def run(self, query: str, candidates: Sequence[Candidate]) -> RerankResult:
         pool = sorted(candidates, key=lambda c: c.rank)[: self.candidates]
@@ -267,11 +284,22 @@ class RerankStage:
             for new_rank, i in enumerate(order, 1)
         ]
         passages = self._sources(ranked)
-        confident = gate([p.score for p in passages], min_score=self.min_score,
-                         min_sources=self.min_sources)  # no passages => False => abstain
+        gate_pool = list(ranked[: self.top_n])  # D6.12: headnotes count as evidence here
+        confident, reason = self._verdict(gate_pool, passages)
         return RerankResult(query, passages, confident=confident,
                             model=self.reranker.model_name, n_scored=len(pool),
-                            timings_ms={"rerank": elapsed}, ranked=ranked)
+                            timings_ms={"rerank": elapsed}, ranked=ranked,
+                            gate_pool=gate_pool, abstain_reason=reason)
+
+    def _verdict(self, gate_pool: Sequence[RankedPassage],
+                 passages: Sequence[RankedPassage]) -> tuple[bool, AbstainReason | None]:
+        """Gate on the pool, then require something citable. Empty pool => abstain."""
+        if not gate([p.score for p in gate_pool], min_score=self.min_score,
+                    min_sources=self.min_sources):
+            return False, "below_threshold"
+        if not passages:
+            return False, "no_citable_passage"
+        return True, None
 
     def _sources(self, ranked: Sequence[RankedPassage]) -> list[RankedPassage]:
         """top_n citable passages; retrieval_only skips headnotes (they keep their rank)."""
@@ -307,7 +335,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help=f"cross-encoder (default {settings.rerank.model})")
     parser.add_argument("--candidates", type=int, default=settings.rerank.candidates)
     parser.add_argument("--no-rerank", action="store_true")
-    parser.add_argument("--headnote", choices=HEADNOTE_POLICIES, default="keep")
+    parser.add_argument("--headnote", choices=HEADNOTE_POLICIES,
+                        default=settings.rerank.headnote)
     parser.add_argument("--year-from", type=int)
     parser.add_argument("--year-to", type=int)
     parser.add_argument("--fake", action="store_true", help="hashing embedders + overlap reranker")
@@ -327,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
     stage = RerankStage(reranker, enabled=enabled, candidates=max(args.candidates, r.top_n),
                         top_n=r.top_n, include_header=r.include_header,
                         min_score=g.min_rerank_score, min_sources=g.min_sources,
-                        headnote=args.headnote)
+                        headnote=args.headnote, headnote_penalty=r.headnote_penalty)
     if enabled and not args.fake and model_name != r.model:
         print(f"note: gate threshold {g.min_rerank_score} belongs to {r.model}; "
               f"its verdict for {model_name} is not calibrated")
@@ -347,7 +376,9 @@ def main(argv: list[str] | None = None) -> int:
           f"search {hits.timings_ms.get('search', 0):.0f} ms | "
           f"rerank {result.timings_ms.get('rerank', 0):.0f} ms | "
           f"best {result.best_score if result.best_score is None else round(result.best_score, 3)}"
-          f" | {verdict} (threshold {stage.min_score}, min_sources {stage.min_sources})")
+          f" | {verdict}{'' if result.abstain_reason is None else ' ' + result.abstain_reason}"
+          f" (threshold {stage.min_score}, min_sources {stage.min_sources},"
+          f" headnote {stage.headnote})")
     print(format_result(result) or "(no passages)")
     return 0
 

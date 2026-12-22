@@ -288,6 +288,11 @@ class RetrievalSettings(_Section):
         return self
 
 
+# Mirrors rerank.HeadnotePolicy. Defined here, not imported: config must stay importable
+# without the retrieval stack (qdrant-client, fastembed).
+HeadnotePolicy = Literal["keep", "retrieval_only", "downweight", "drop"]
+
+
 class RerankSettings(_Section):
     enabled: bool
     model: str  # any fastembed TextCrossEncoder; the gate threshold is calibrated per model
@@ -297,11 +302,19 @@ class RerankSettings(_Section):
     include_header: bool  # score "header\n\ntext" like the embedder does (ablation)
     # No max_length: fastembed fixes truncation at 512 tokens (measured), so a key here
     # would claim a control we don't have.
+    # Headnotes (payload method "preamble"), D5.10 + D6.12. retrieval_only: ranked and
+    # counted by the gate, never cited. "drop" is applied at SEARCH time by the caller
+    # (SearchFilters.exclude_methods); the stage itself then sees no headnotes.
+    headnote: HeadnotePolicy = "retrieval_only"
+    headnote_penalty: float = Field(default=2.0, ge=0)  # logits; used by "downweight" only
 
     @model_validator(mode="after")
     def _top_n_fits_candidates(self) -> Self:
         if self.top_n > self.candidates:
             raise ValueError(f"top_n ({self.top_n}) must be <= candidates ({self.candidates})")
+        if self.headnote == "downweight" and not self.enabled:
+            # Same rule as RerankStage, but at startup instead of at the first query.
+            raise ValueError("rerank.headnote 'downweight' needs rerank.enabled (it shifts logits)")
         return self
 
 
@@ -432,4 +445,11 @@ def get_settings() -> Settings:
 
 settings = get_settings()
 
-__all__ = ["PROJECT_ROOT", "ChunkVariant", "Settings", "get_settings", "settings"]
+__all__ = [
+    "PROJECT_ROOT",
+    "ChunkVariant",
+    "HeadnotePolicy",
+    "Settings",
+    "get_settings",
+    "settings",
+]
