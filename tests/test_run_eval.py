@@ -1,12 +1,14 @@
 """run_eval: pure helpers + the Runner end to end on a tiny in-memory corpus.
 
 No models and no server: HashingDense/SparseEmbedder, OverlapReranker and
-QdrantClient(':memory:') with two toy collections (paragraph + fixed).
+QdrantClient(':memory:') with two toy collections (paragraph + fixed). Phase 7 adds report
+provenance (chunk fingerprints, stale-index flag) and the gate verdict in per-question details.
 """
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +20,9 @@ from lexsc.evaluation.run_eval import (
     Runner,
     apply_judgments,
     build_pool,
+    chunk_fingerprints,
     doc_ranking,
+    format_chunk_meta,
     parse_judgments,
     search_filters,
     stage_policy,
@@ -174,6 +178,51 @@ def test_pool_sheet_roundtrip_and_apply() -> None:
     assert next(q for q in updated if q.id == "u-1").relevant_doc_ids == ()
 
 
+def write_chunks(root: Path, variant: str, files: dict[str, str]) -> Path:
+    folder = root / variant
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (folder / name).write_text(text, encoding="utf-8")
+    return folder
+
+
+def test_chunk_fingerprints_read_version_from_data(tmp_path: Path) -> None:
+    write_chunks(tmp_path, "paragraph", {
+        "year=2022.jsonl": '{"chunker_version": 3}\n{"chunker_version": 3}\n',
+        "year=2023.jsonl": '{"chunker_version": 3}\n',
+    })
+    prints = chunk_fingerprints(tmp_path, ["paragraph", "paragraph", "fixed"])
+    assert list(prints) == ["fixed", "paragraph"]  # deduplicated, sorted
+    assert prints["paragraph"]["chunks"] == 3
+    assert prints["paragraph"]["chunker_version"] == [3]
+    assert len(prints["paragraph"]["fp"]) == 12
+    assert prints["fixed"] == {"fp": "missing", "chunks": 0, "chunker_version": []}
+
+
+def test_chunk_fingerprint_is_stable_and_changes_on_any_edit(tmp_path: Path) -> None:
+    folder = write_chunks(tmp_path, "paragraph", {"year=2022.jsonl": '{"chunker_version": 2}\n'})
+    first = chunk_fingerprints(tmp_path, ["paragraph"])["paragraph"]
+    assert chunk_fingerprints(tmp_path, ["paragraph"])["paragraph"] == first  # deterministic
+    (folder / "year=2022.jsonl").write_text('{"chunker_version": 3}\n', encoding="utf-8")
+    second = chunk_fingerprints(tmp_path, ["paragraph"])["paragraph"]
+    assert second["fp"] != first["fp"]
+    assert (first["chunker_version"], second["chunker_version"]) == ([2], [3])
+
+
+def test_format_chunk_meta_flags_a_stale_index() -> None:
+    prints = {
+        "fixed": {"fp": "aaa", "chunks": 10, "chunker_version": [2]},
+        "paragraph": {"fp": "bbb", "chunks": 3, "chunker_version": [3]},
+    }
+    line = format_chunk_meta(prints, {"fixed": 10, "paragraph": 5})
+    assert line == (
+        "fixed v2 fp=aaa (10 chunks); "
+        "paragraph v3 fp=bbb (3 chunks) STALE INDEX: collection has 5 points"
+    )
+    assert "STALE" not in format_chunk_meta(prints, {"paragraph": None})  # unknown count
+    assert format_chunk_meta({}, {}) == ""
+
+
 def test_apply_skips_conflicts() -> None:
     updated, log = apply_judgments(QUESTIONS, {"q-dd": {"D1": "n"}, "nope": {"X": "r"}})
     assert next(q for q in updated if q.id == "q-dd").nonrelevant_doc_ids == ()
@@ -214,6 +263,20 @@ def test_run_spec_without_reranker_has_no_calibration(runner: Runner) -> None:
     assert run.calibration is None
     assert "rerank" not in run.result.latency
     assert all(v is None for v in run.result.best_logits.values())
+    assert all(d["confident"] is None and d["abstain_reason"] is None
+               for d in run.details.values())  # gate not applicable without a reranker
+
+
+def test_details_record_the_gate_verdict(runner: Runner) -> None:
+    spec = ExperimentSpec(
+        name="r", label="r", reranker=MINILM, candidates=6, top_n=2, top_k=6, prefetch_limit=6
+    )
+    run = runner.run_spec(spec, QUESTIONS, timed=False)
+    for d in run.details.values():
+        assert d["confident"] in (True, False)
+        assert (d["abstain_reason"] is None) == d["confident"]
+    assert run.details["q-dd"]["confident"] is True
+    assert run.details["u-1"]["abstain_reason"] == "below_threshold"  # no word overlap
 
 
 def test_headnote_policies_change_sources_not_ranking(runner: Runner) -> None:
