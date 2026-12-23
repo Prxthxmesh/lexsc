@@ -89,6 +89,27 @@ def test_real_answer_splits_into_its_five_sentences() -> None:
     assert sentences[3].startswith("In *Paranagouda*")
 
 
+def test_markdown_emphasis_does_not_hide_initials_or_boundaries() -> None:
+    # 2026-12-24 answer to doc-003: "*B. R. Patil*" was split after "*B." (fake uncited claim).
+    text = ("The Court in *B. R. Patil* noted that joinder is optional [S3]. "
+            "Omission is **fatal.** It bars a later suit [S2].")
+    assert split_sentences(text) == [
+        "The Court in *B. R. Patil* noted that joinder is optional [S3].",
+        "Omission is **fatal.**",
+        "It bars a later suit [S2].",
+    ]
+
+
+def test_paragraph_end_citation_block_cites_only_the_last_sentence() -> None:
+    # 2026-12-24 answers doc-001/002: one block of labels after the last sentence.
+    answer = ("Restitution undoes a benefit gained under an interim order. "
+              "The successful party may recover it in money. "
+              "This is the Court's own reasoning in the cases cited. [S1][S2]")
+    report = verify_answer(answer, SOURCES)
+    assert [s.labels for s in report.sentences] == [(), (), ("S1", "S2")]
+    assert [s.index for s in report.uncited_claims] == [0, 1]
+
+
 # -------------------------------------------------------------------------------- labels
 
 

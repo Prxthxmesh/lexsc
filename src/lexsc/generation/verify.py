@@ -16,9 +16,12 @@ What it cannot check: whether a cited passage actually SUPPORTS the sentence (va
 the same as supported). That needs the LLM judge (evaluation/judge.py), which consumes the
 (sentence, cited sources) pairs produced here.
 
-Sentence splitting is legal-aware: "v.", "s.", "Ors.", "No.", "paras.", initials ("M. R. Shah")
-and dotted abbreviations ("S.C.R.", "Cr.P.C.") do not end a sentence; markers placed after the
-full stop ("... held so. [S1]") are moved back to the sentence they belong to.
+Sentence splitting is legal-aware: "v.", "s.", "Ors.", "No.", "paras.", initials ("M. R. Shah",
+also inside markdown emphasis: "*B. R. Patil*") and dotted abbreviations ("S.C.R.", "Cr.P.C.")
+do not end a sentence; markers placed after the full stop ("... held so. [S1]") are moved back
+to the sentence they belong to. A citation block after the LAST sentence of a paragraph
+("... reasoning. [S1][S5][S6]") therefore cites that last sentence only: by design, since a
+reader cannot tell which earlier sentence each label was meant for.
 """
 
 from __future__ import annotations
@@ -42,7 +45,9 @@ ABBREVIATIONS = frozenset({
     "p", "pp", "cl", "r", "rr", "o", "ch", "vol", "hon'ble", "govt", "dept", "st", "sh",
     "smt", "ld", "id", "ibid", "supra", "u/s",
 })
-_BOUNDARY = re.compile(r"[.?!][\"”’')\]]*(?=\s+|$)")
+# Closers after the stop: quotes, brackets and markdown emphasis ("is **fatal.** Next").
+_BOUNDARY = re.compile(r"[.?!][\"”’')\]*_]*(?=\s+|$)")
+_EMPHASIS = "*_"
 _BLOCK_SPLIT = re.compile(r"\n\s*\n|\n(?=\s*(?:[-*•]|\d{1,2}[.)])\s)")
 _QUOTE = re.compile(r"[“\"]([^”\"]{3,}?)[”\"]")
 _ELLIPSIS = re.compile(r"\s*(?:\.\s?\.\s?\.|…)\s*")
@@ -157,20 +162,21 @@ class VerificationReport:
 
 def _ends_sentence(text: str, end: int) -> bool:
     """Is the punctuation run ending at `end` a real sentence boundary?"""
-    before = text[:end].rstrip("\"”’')]")
+    before = text[:end].rstrip("\"”’')]" + _EMPHASIS)
     if not before or before[-1] in "?!":
         return True
     words = before[:-1].split()
     if not words:
         return False
-    word = words[-1].lstrip("(\"“‘'[").lower()
+    # Markdown emphasis must not hide the word: "*B. R. Patil*" has the initial "B".
+    word = words[-1].lstrip("(\"“‘'[" + _EMPHASIS).rstrip(_EMPHASIS).lower()
     if word in ABBREVIATIONS or "." in word:  # "v", "no"; "s.c.r", "cr.p.c", "i.e"
         return False
     if len(word) == 1 and word.isalpha():  # initial: "M. R. Shah"
         return False
     if len(words) == 1 and word.isdigit():  # list item number: "1. Third point"
         return False
-    nxt = text[end:].lstrip()
+    nxt = text[end:].lstrip().lstrip(_EMPHASIS)
     return not nxt or not nxt[0].islower()  # "... u/s. 3 of the Act" continues
 
 
