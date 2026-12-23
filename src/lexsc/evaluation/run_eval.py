@@ -4,6 +4,8 @@
         [--only r-none r-minilm] [--repeats 3] [--warmup 3] [--pause-s 0] [--limit 5] [--fake]
     uv run python -m lexsc.evaluation.run_eval pool --suite ablation --suite rerankers
     uv run python -m lexsc.evaluation.run_eval apply eval/drafts/pool.md [--dry-run]
+    uv run python -m lexsc.evaluation.run_eval answers [--limit 5] [--no-judge] [--force]
+        [--labels eval/drafts/<stamp>_judge_labels.md] [--label-n 40]
 
 run    one report pair per suite: eval/reports/<YYYY-MM-DD_HHMM>_<suite>.{json,md}. The JSON
        keeps per-question scores, rankings and sources, so tables can be re-derived later.
@@ -11,6 +13,12 @@ pool   runs the suites once (no timing) and writes a judging sheet: for every qu
        union of each system's top-10 docs that are not yet judged (TREC-style pooling).
 apply  reads your marks from that sheet ([r] relevant, [n] not relevant, [ ] skip) and
        updates eval/golden_set.jsonl (atomic write, validated, fingerprint printed).
+answers (Phase 7) runs the PRODUCTION configuration (settings, not a suite spec) end to end:
+       retrieve -> rerank -> gate -> generate -> verify -> judge, and writes
+       eval/reports/<stamp>_answers.{md,json} plus a judge-validation sheet in eval/drafts/.
+       A pessimistic token estimate is checked against llm/judge tokens_per_day first
+       (--force overrides; cache hits make real use lower). --labels adds human-vs-judge
+       agreement; verdicts are cached, so a re-run with labels costs no tokens.
 
 Provenance: every report's meta stamps git sha, golden fingerprint AND, per chunk variant
 used, a chunk fingerprint (sha256 of the variant's JSONL files), the chunk count and the
@@ -546,7 +554,8 @@ def build_meta(
         "qdrant": f"{settings.qdrant.url or settings.qdrant.path} v{qdrant_version}",
         "collections": ", ".join(f"{k}={v:,}" for k, v in counts.items()),
         "embedding": f"{e.dense_model} + {e.sparse_model}, threads={e.threads}",
-        "timing": f"warmup {args.warmup} q, repeats {args.repeats}, pause {args.pause_s}s",
+        "timing": (f"warmup {args.warmup} q, repeats {args.repeats}, pause {args.pause_s}s"
+                   if hasattr(args, "repeats") else "one pass (answers)"),
         "chunks": format_chunk_meta(prints, points) or "n/a",
         "gate_current": f"min_rerank_score={settings.gate.min_rerank_score} (sigmoid), "
         f"pool ranked[:top_n] incl. headnotes (D6.12), settings headnote={r.headnote}",
@@ -679,6 +688,135 @@ def cmd_run(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def production_spec(settings: Settings) -> ExperimentSpec:
+    """The configuration a user query gets, as an ExperimentSpec (so Runner can build it)."""
+    r, rt = settings.rerank, settings.retrieval
+    return ExperimentSpec(
+        name="production",
+        label="production (settings.yaml)",
+        reranker=r.model if r.enabled else None,
+        candidates=r.candidates,
+        top_n=r.top_n,
+        top_k=rt.top_k,
+        prefetch_limit=rt.prefetch_limit,
+        mode=rt.mode,
+        variant=settings.qdrant.variant,
+        headnote=r.headnote,
+        headnote_penalty=r.headnote_penalty,
+        query_instruction=bool(settings.embedding.query_instruction),
+    )
+
+
+def budget_problems(estimate: dict[str, int], settings: Settings, *, judge: bool) -> list[str]:
+    """Estimated tokens over a role's tokens_per_day -> one message per role."""
+    problems = []
+    roles = [("generation", settings.llm)] + ([("judge", settings.judge)] if judge else [])
+    for role, cfg in roles:
+        limit = cfg.tokens_per_day
+        if limit is not None and estimate[role] > limit:
+            problems.append(f"{role}: ~{estimate[role]:,} tokens estimated > tokens_per_day "
+                            f"{limit:,} ({cfg.model})")
+    return problems
+
+
+def cmd_answers(args: argparse.Namespace, settings: Settings) -> int:
+    from lexsc.evaluation.answers import (
+        AnswerEvaluator,
+        estimate_run_tokens,
+        render_answers_report,
+        summarize,
+    )
+    from lexsc.evaluation.judge import (
+        Judge,
+        agreement,
+        judge_fingerprint,
+        label_sheet,
+        parse_labels,
+        sample_for_labelling,
+    )
+    from lexsc.generation.generate import Generator
+
+    golden_all = load_golden(args.golden)
+    questions = golden_all[: args.limit]
+    use_judge = settings.judge.enabled and not args.no_judge
+    estimate = estimate_run_tokens(questions, judge=use_judge)
+    print(f"token estimate (no cache hits): generation ~{estimate['generation']:,}, "
+          f"judge ~{estimate['judge']:,}")
+    if (problems := budget_problems(estimate, settings, judge=use_judge)) and not args.force:
+        raise SystemExit("over the daily budget: " + "; ".join(problems)
+                         + " -> use --limit, --no-judge, or --force (cache hits lower real use)")
+
+    runner = make_runner(settings, fake=args.fake)
+    spec = production_spec(settings)
+    out_dir, sheet_dir = Path(args.out_dir), Path(args.sheet_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
+    try:
+        specs, counts = preflight(runner, [spec], questions, strict=not args.fake)
+        if not specs:
+            raise SystemExit(f"collection for {spec.variant!r} missing")
+        retriever, stage = runner.retriever(spec), runner.stage(spec)
+
+        def retrieve(q: GoldenQuestion) -> tuple[RerankResult, dict[str, float]]:
+            t0 = time.perf_counter()
+            hits = retriever.search(q.question, filters=search_filters(q, spec))
+            rr = stage.run(q.question, hits.candidates)
+            total = (time.perf_counter() - t0) * 1000
+            return rr, {**hits.timings_ms, **rr.timings_ms, "total": total}
+
+        generator = Generator.from_settings(settings)
+        judge = Judge.from_settings(settings) if use_judge else None
+        print(f"[answers] {len(questions)} questions | {settings.llm.model}"
+              f" | judge {settings.judge.model if judge else 'off'}")
+        run = AnswerEvaluator(retrieve, generator, judge).run(questions)
+        meta = build_meta(settings, runner, questions, golden_all, Path(args.golden), counts,
+                          args, specs)
+    finally:
+        runner.client.close()
+
+    g, j = settings.llm, settings.judge
+    meta["generator"] = (f"{g.model} | prompt {generator.prompt.version} "
+                         f"fp={generator.prompt_fp} | effort {g.reasoning_effort}, "
+                         f"temperature {g.temperature}, max_tokens {g.max_tokens}")
+    meta["judge"] = (f"{j.model} | prompt {j.prompt_version} "
+                     f"fp={judge_fingerprint(judge.prompt)}" if judge else "off (--no-judge)")
+    meta["pipeline"] = (f"{spec.mode} {spec.variant}, rerank {spec.reranker} "
+                        f"{spec.candidates}->{spec.top_n}, headnote {spec.headnote}")
+
+    judge_map = {pair.pair_id: verdict for pair, verdict in run.judged}
+    agree = None
+    if args.labels:
+        human = parse_labels(Path(args.labels).read_text(encoding="utf-8-sig"))
+        agree = agreement(human, judge_map)
+        meta["labels"] = f"{args.labels} ({len(human)} labelled pairs)"
+    summary = summarize(run.outcomes)
+    tag = "_fake" if args.fake else ""
+    base = out_dir / f"{stamp}_answers{tag}"
+    base.with_suffix(".md").write_text(
+        render_answers_report("LexSC eval: answers", summary, run.outcomes, meta, agree),
+        encoding="utf-8",
+    )
+    payload = {"suite": "answers", "meta": meta, "summary": summary, "agreement": agree,
+               **run.to_dict()}
+    base.with_suffix(".json").write_text(
+        json.dumps(to_jsonable(payload), ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+    print(f"  wrote {base}.md / .json")
+    if judge and run.judged and not args.labels:
+        sheet_dir.mkdir(parents=True, exist_ok=True)
+        sheet = sheet_dir / f"{stamp}_judge_labels{tag}.md"
+        sheet.write_text(label_sheet(sample_for_labelling(run.judged, args.label_n)),
+                         encoding="utf-8")
+        print(f"  wrote {sheet} (label it, then re-run with --labels {sheet})")
+    a = summary["abstention"]
+    print(f"  correct abstention {a['correct_abstention']['k']}/{a['correct_abstention']['n']}"
+          f" | false abstention {a['false_abstention']['k']}/{a['false_abstention']['n']}"
+          f" | faithfulness {summary['judge']['faithfulness_mean']}"
+          f" | generation ${summary['cost']['generation_usd']:.4f}"
+          f" judge ${summary['cost']['judge_usd']:.4f}")
+    return 0
+
+
 def cmd_pool(args: argparse.Namespace, settings: Settings) -> int:
     questions = load_golden(args.golden)[: args.limit]
     runner = make_runner(settings, fake=args.fake)
@@ -744,6 +882,18 @@ def build_parser(settings: Settings) -> argparse.ArgumentParser:
     pl.add_argument("--depth", type=int, default=POOL_DEPTH)
     pl.add_argument("--out", default="eval/drafts/pool.md")
 
+    ans = sub.add_parser("answers", help="Phase 7: generate + verify + judge on the golden set")
+    ans.add_argument("--golden", default=golden)
+    ans.add_argument("--limit", type=int, help="first N questions only (smoke runs)")
+    ans.add_argument("--fake", action="store_true",
+                     help="hashing embedders + *_fake collections (the LLMs stay real)")
+    ans.add_argument("--no-judge", action="store_true", help="deterministic checks only")
+    ans.add_argument("--force", action="store_true", help="ignore the daily token budget check")
+    ans.add_argument("--labels", help="marked judge-validation sheet -> agreement in report")
+    ans.add_argument("--label-n", type=int, default=40, help="pairs on the validation sheet")
+    ans.add_argument("--out-dir", default=str(settings.eval.reports_dir))
+    ans.add_argument("--sheet-dir", default="eval/drafts")
+
     a = sub.add_parser("apply", help="apply [r]/[n] marks from a judging sheet")
     a.add_argument("sheet")
     a.add_argument("--golden", default=golden)
@@ -762,6 +912,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_apply(args)
     if args.cmd == "pool":
         return cmd_pool(args, settings)
+    if args.cmd == "answers":
+        return cmd_answers(args, settings)
     return cmd_run(args, settings)
 
 
