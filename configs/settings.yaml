@@ -131,7 +131,8 @@ gate:
 
 # --- LLM: answer generator (Phase 7) -------------------------------------------
 # Groq, free tier. Limits per model (console.groq.com/docs/rate-limits, checked 2026-12-20):
-# 30 requests/min, 1,000 requests/day, 8K tokens/min, 200K tokens/day.
+# 30 requests/min, 1,000 requests/day, 8K tokens/min, 200K tokens/day. Real limits are per
+# organisation: check console.groq.com/settings/limits (gpt-oss-120b here allows 10 RPM).
 # Prices: console.groq.com/docs/models, checked 2026-12-22 (USD per 1M tokens).
 llm:
   model: groq/openai/gpt-oss-20b # any LiteLLM model string
@@ -141,7 +142,8 @@ llm:
   timeout_s: 60
   num_retries: 2
   stream: true
-  prompt_version: answer-v1      # bump on ANY prompt change (cache key + report stamp)
+  prompt_version: answer-v2      # bump on ANY prompt change (cache key + report stamp);
+                                 # v1 kept for comparison: LEXSC_LLM__PROMPT_VERSION=answer-v1
   price_input_per_mtok: 0.17
   price_output_per_mtok: 0.36
   tokens_per_minute: 8000
@@ -164,7 +166,8 @@ judge:
   price_input_per_mtok: 0.33
   price_output_per_mtok: 0.71
   tokens_per_minute: 8000        # Groq limits are per model: the judge has its own budget
-  requests_per_minute: 30
+  requests_per_minute: 10        # measured: this org's free tier, 429 on 2026-12-24 said
+                                 # "RPM: Limit 10" (docs page said 30). Trust the 429.
   tokens_per_day: 200000
   cache_dir: data/llm_cache
 

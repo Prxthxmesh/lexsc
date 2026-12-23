@@ -134,8 +134,21 @@ def test_prompt_registry_and_fingerprint() -> None:
     assert prompt_fingerprint(prompt) == prompt_fingerprint(get_prompt("answer-v1"))
     edited = replace(prompt, system=prompt.system + " Be brief.")
     assert prompt_fingerprint(edited) != prompt_fingerprint(prompt)  # edit without bump shows
-    with pytest.raises(KeyError, match="answer-v1"):
+    assert prompt_fingerprint(get_prompt("answer-v2")) != prompt_fingerprint(prompt)
+    with pytest.raises(KeyError, match="answer-v1, answer-v2"):
         get_prompt("answer-v9")
+
+
+def test_settings_select_a_registered_prompt() -> None:
+    assert get_prompt(settings.llm.prompt_version).version == settings.llm.prompt_version
+
+
+def test_answer_v2_states_the_rules_the_v1_smoke_run_broke() -> None:
+    system = get_prompt("answer-v2").system
+    assert ABSTAIN_TOKEN in system
+    assert "before its full stop" in system and "Never collect labels" in system
+    assert "no markdown" in system and "NOT barred" in system
+    assert "about your own sourcing" in system
 
 
 # ------------------------------------------------------------------- abstain detection
@@ -238,7 +251,7 @@ def test_missing_key_fails_before_any_call() -> None:
 
 
 def test_prompt_version_must_match_settings() -> None:
-    other = replace(get_prompt("answer-v1"), version="answer-v2")
+    other = replace(get_prompt("answer-v1"), version="answer-v9")
     with pytest.raises(ValueError, match="prompt_version"):
         Generator(CFG, complete=FakeLLM([]), prompt=other)
 
