@@ -129,14 +129,44 @@ gate:
   min_sources: 1                 # confident <=> >= this many passages count;
                                  # must be <= rerank.top_n (validated in config.py)
 
-# --- LLM (Phase 7) ------------------------------------------------------------
+# --- LLM: answer generator (Phase 7) -------------------------------------------
+# Groq, free tier. Limits per model (console.groq.com/docs/rate-limits, checked 2026-12-20):
+# 30 requests/min, 1,000 requests/day, 8K tokens/min, 200K tokens/day.
+# Prices: console.groq.com/docs/models, checked 2026-12-22 (USD per 1M tokens).
 llm:
   model: groq/openai/gpt-oss-20b # any LiteLLM model string
+  temperature: 0.0
+  reasoning_effort: low          # gpt-oss: low | medium | high; reasoning is never shown
+  max_tokens: 2048               # includes hidden reasoning tokens on gpt-oss
+  timeout_s: 60
+  num_retries: 2
+  stream: true
+  prompt_version: answer-v1      # bump on ANY prompt change (cache key + report stamp)
+  price_input_per_mtok: 0.17
+  price_output_per_mtok: 0.36
+  tokens_per_minute: 8000
+  requests_per_minute: 30
+  tokens_per_day: 200000
+  cache_dir: data/llm_cache      # git-ignored (data/); null disables the response cache
+
+# --- LLM-as-judge (Phase 7 evaluation only) --------------------------------------
+# A stronger model than the generator, from the same family: its verdicts are validated
+# against hand labels before any judge-based number is reported.
+judge:
+  enabled: true
+  model: groq/openai/gpt-oss-120b
   temperature: 0.0
   reasoning_effort: low
   max_tokens: 1024
   timeout_s: 60
   num_retries: 2
+  prompt_version: judge-v1
+  price_input_per_mtok: 0.33
+  price_output_per_mtok: 0.71
+  tokens_per_minute: 8000        # Groq limits are per model: the judge has its own budget
+  requests_per_minute: 30
+  tokens_per_day: 200000
+  cache_dir: data/llm_cache
 
 # --- Cache (Phase 8) ----------------------------------------------------------
 cache:

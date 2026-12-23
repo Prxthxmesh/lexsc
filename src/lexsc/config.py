@@ -325,13 +325,62 @@ class GateSettings(_Section):
     min_sources: PositiveInt  # confident <=> >= this many passages score >= threshold
 
 
-class LLMSettings(_Section):
-    model: str
+class _LLMEndpoint(_Section):
+    """One LLM role (generator or judge): model, sampling, limits, price, cache.
+
+    Values live in settings.yaml; the API key is GROQ_API_KEY (env only, see Settings).
+    """
+
+    model: str = Field(min_length=1)  # any LiteLLM model string, e.g. groq/openai/gpt-oss-20b
     temperature: float = Field(ge=0, le=2)
     reasoning_effort: Literal["low", "medium", "high"]
+    # gpt-oss counts its (hidden) reasoning tokens against max_tokens: leave room for both.
     max_tokens: PositiveInt
     timeout_s: float = Field(gt=0)
     num_retries: NonNegativeInt
+    # Bump when the prompt text changes: part of the response-cache key and of every report,
+    # so answers from different prompts are never mixed or compared as like for like.
+    prompt_version: str = Field(min_length=1)
+    # USD per 1M tokens, copied from the provider's price page (date in settings.yaml).
+    # Used for cost/query in reports; 0 is allowed (local or free models).
+    price_input_per_mtok: float = Field(ge=0)
+    price_output_per_mtok: float = Field(ge=0)
+    # Client-side pacing so a 38-question eval never trips the provider's limits. None = no
+    # limit enforced. tokens_per_day is checked BEFORE a run (estimated), not mid-run.
+    tokens_per_minute: PositiveInt | None = None
+    requests_per_minute: PositiveInt | None = None
+    tokens_per_day: PositiveInt | None = None
+    # Response cache (one JSON file per request hash). None = no cache. Re-running an eval
+    # with an unchanged model + prompt + sources then costs no tokens.
+    cache_dir: Path | None = None
+
+    @model_validator(mode="after")
+    def _one_request_fits_the_minute(self) -> Self:
+        # A request reserves max_tokens of output; if that alone exceeds the per-minute
+        # budget, the pacer could never send it.
+        if self.tokens_per_minute is not None and self.max_tokens >= self.tokens_per_minute:
+            raise ValueError(
+                f"max_tokens ({self.max_tokens}) must be < tokens_per_minute "
+                f"({self.tokens_per_minute})"
+            )
+        return self
+
+    def cost_usd(self, prompt_tokens: int, completion_tokens: int) -> float:
+        """Price of one call from the provider's token counts (completion includes reasoning)."""
+        return (prompt_tokens * self.price_input_per_mtok
+                + completion_tokens * self.price_output_per_mtok) / 1_000_000
+
+
+class LLMSettings(_LLMEndpoint):
+    """The answer generator (Phase 7 generate.py)."""
+
+    stream: bool = True  # stream tokens to the caller; verification runs on the full text
+
+
+class JudgeSettings(_LLMEndpoint):
+    """LLM-as-judge for answer metrics (Phase 7 evaluation only, never at query time)."""
+
+    enabled: bool = True  # off => only the deterministic citation checks run
 
 
 class CacheSettings(_Section):
@@ -389,6 +438,7 @@ class Settings(BaseSettings):
     rerank: RerankSettings
     gate: GateSettings
     llm: LLMSettings
+    judge: JudgeSettings
     cache: CacheSettings
     api: ApiSettings
     log: LogSettings
@@ -434,6 +484,9 @@ class Settings(BaseSettings):
         self.qdrant.path = _resolve(self.qdrant.path)
         self.eval.golden_set = _resolve(self.eval.golden_set)
         self.eval.reports_dir = _resolve(self.eval.reports_dir)
+        for endpoint in (self.llm, self.judge):
+            if endpoint.cache_dir is not None:
+                endpoint.cache_dir = _resolve(endpoint.cache_dir)
         return self
 
 
