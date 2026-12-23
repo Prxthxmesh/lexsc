@@ -155,6 +155,16 @@ def test_uncited_claims_and_meta_exemption() -> None:
     assert report.uncited_claim_ratio == pytest.approx(1 / 2)
 
 
+def test_questions_are_not_claims() -> None:
+    # answer-v3 smoke check: "Is corroboration needed? No [S2]." -> the question part asserts
+    # nothing and must not count as an uncited claim.
+    report = verify_answer("Is corroboration needed at all? No, it is not needed [S2].", SOURCES)
+    assert [(s.text, s.is_claim) for s in report.sentences] == [
+        ("Is corroboration needed at all?", False), ("No, it is not needed [S2].", True)
+    ]
+    assert report.uncited_claims == []
+
+
 def test_meta_sentence_with_a_citation_is_still_a_claim() -> None:
     report = verify_answer("The sources do not say it was overruled; it was followed [S2].",
                            SOURCES)

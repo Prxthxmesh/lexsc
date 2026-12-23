@@ -7,6 +7,13 @@
 Streaming as events, so Phase 8 can forward them as NDJSON unchanged:
     Event("sources", [Source, ...])  ->  Event("token", "text") ...  ->  Event("done", result)
 
+Two paths, chosen by the prompt's mode (prompts.py, D7.x):
+- text (answer-v1, v2): streamed completion; tokens are forwarded as they arrive.
+- json (answer-v3): one non-streamed call with a strict JSON schema (Groq does not stream
+  structured output); the answer is validated, rendered to "text [S1]." prose and emitted
+  as one token event per SENTENCE. "insufficient": true -> abstention "model_declined";
+  unparseable or truncated JSON -> abstention "invalid_output" (never cached).
+
 Guarantees:
 - No LLM call unless the gate passed and there is at least one citable source.
 - Reasoning is never exposed. Groq is asked not to return it (include_reasoning=false), AND
@@ -42,10 +49,13 @@ from lexsc.generation.prompts import (
     DISCLAIMER,
     AnswerPrompt,
     Source,
+    answer_schema,
     build_messages,
     get_prompt,
     make_sources,
+    parse_structured,
     prompt_fingerprint,
+    render_sentences,
 )
 
 if TYPE_CHECKING:
@@ -53,7 +63,8 @@ if TYPE_CHECKING:
     from lexsc.retrieval.rerank import RerankResult
 
 Status = Literal["answered", "abstained"]
-AbstainReason = Literal["below_threshold", "no_citable_passage", "model_declined"]
+AbstainReason = Literal["below_threshold", "no_citable_passage", "model_declined",
+                        "invalid_output"]
 CHARS_PER_TOKEN = 4  # rough English estimate, used only to pace requests BEFORE sending
 
 
@@ -305,6 +316,9 @@ class Generator:
         params = self._params()
         key = ResponseCache.key({"messages": messages, "prompt_fp": self.prompt_fp, **params})
         hit = self.cache.get(key) if self.cache else None
+        if self.prompt.mode == "json":
+            yield from self._json(question, sources, messages, key, hit)
+            return
         if hit is not None:
             yield from self._replay(question, sources, hit)
             return
@@ -319,6 +333,7 @@ class Generator:
             "max_tokens": c.max_tokens,
             "reasoning_effort": c.reasoning_effort,
             "prompt_version": c.prompt_version,
+            "mode": self.prompt.mode,
         }
 
     def _abstained(self, question: str, sources: list[Source], reason: AbstainReason,
@@ -355,6 +370,67 @@ class Generator:
         yield Event("done", self._finish(question, sources, text, usage=usage, cached=True,
                                          finish_reason=hit.get("finish_reason"),
                                          timings={"llm": 0.0}))
+
+    def _json(self, question: str, sources: list[Source], messages: list[dict[str, str]],
+              key: str, hit: Mapping[str, Any] | None) -> Iterator[Event]:
+        """Structured answer: one call (or a cache hit), validate, render, sentence events."""
+        labels = [s.label for s in sources]
+        if hit is not None:
+            raw, finish = hit["text"], hit.get("finish_reason")
+            u = hit.get("usage", {})
+            usage = Usage(int(u.get("prompt_tokens", 0)), int(u.get("completion_tokens", 0)))
+            cached, timings = True, {"llm": 0.0}
+        else:
+            self.require_key()
+            estimate = approx_tokens(messages) + self.cfg.max_tokens // 2
+            handle = self.pacer.acquire(estimate) if self.pacer else None
+            t0 = self.clock()
+            response = self.complete(
+                model=self.cfg.model, messages=messages, stream=False,
+                temperature=self.cfg.temperature, max_tokens=self.cfg.max_tokens,
+                reasoning_effort=self.cfg.reasoning_effort, timeout=self.cfg.timeout_s,
+                num_retries=self.cfg.num_retries, extra_body={"include_reasoning": False},
+                response_format=answer_schema(labels),
+            )
+            elapsed = (self.clock() - t0) * 1000
+            choice = (_get(response, "choices") or [{}])[0]
+            raw = _get(_get(choice, "message"), "content") or ""  # never the reasoning field
+            finish = _get(choice, "finish_reason")
+            u = _get(response, "usage") or {}
+            pt = int(_get(u, "prompt_tokens", 0) or 0)
+            ct = int(_get(u, "completion_tokens", 0) or 0)
+            if handle is not None and self.pacer is not None:
+                self.pacer.settle(handle, pt + ct or estimate)
+            usage = Usage(pt, ct, self.cfg.cost_usd(pt, ct))
+            cached, timings = False, {"llm": elapsed, "ttft": elapsed}  # no stream: TTFT = all
+        common = dict(usage=usage, cached=cached, finish_reason=finish,
+                      truncated=finish == "length", timings_ms=timings, model=self.cfg.model)
+        try:
+            if finish == "length":
+                raise ValueError("structured answer truncated at max_tokens")
+            parsed = parse_structured(raw, labels)
+        except ValueError:
+            yield Event("done", self._abstained(question, sources, "invalid_output", **common))
+            return
+        if self.cache is not None and hit is None:
+            self.cache.put(key, {"text": raw, "finish_reason": finish, "mode": "json",
+                                 "usage": {"prompt_tokens": usage.prompt_tokens,
+                                           "completion_tokens": usage.completion_tokens},
+                                 "model": self.cfg.model, "prompt_version": self.prompt.version,
+                                 "prompt_fingerprint": self.prompt_fp})
+        if parsed.insufficient or not parsed.sentences:
+            yield Event("done", self._abstained(question, sources, "model_declined", **common))
+            return
+        rendered = [render_sentences([sentence]) for sentence in parsed.sentences]
+        for i, piece in enumerate(rendered):
+            yield Event("token", piece if i == len(rendered) - 1 else piece + " ")
+        answer = " ".join(rendered)
+        common.pop("model")
+        yield Event("done", GenerationResult(
+            question=question, status="answered", abstain_reason=None, answer=answer,
+            display=f"{answer}\n\n{DISCLAIMER}", sources=sources, model=self.cfg.model,
+            prompt_version=self.prompt.version, prompt_fingerprint=self.prompt_fp, **common,
+        ))
 
     def _live(self, question: str, sources: list[Source], messages: list[dict[str, str]],
               params: Mapping[str, Any], key: str) -> Iterator[Event]:

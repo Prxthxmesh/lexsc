@@ -142,8 +142,9 @@ llm:
   timeout_s: 60
   num_retries: 2
   stream: true
-  prompt_version: answer-v2      # bump on ANY prompt change (cache key + report stamp);
-                                 # v1 kept for comparison: LEXSC_LLM__PROMPT_VERSION=answer-v1
+  prompt_version: answer-v3      # bump on ANY prompt change (cache key + report stamp).
+                                 # v3 = strict JSON (sentence-level citations, D7.x); v1/v2 =
+                                 # text, kept for comparison: LEXSC_LLM__PROMPT_VERSION=answer-v1
   price_input_per_mtok: 0.17
   price_output_per_mtok: 0.36
   tokens_per_minute: 8000

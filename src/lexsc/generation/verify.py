@@ -5,7 +5,8 @@
 What code can check without a model, and therefore always checks:
 - INVALID citations: a marker whose label was not among the sources ("[S9]" with six sources).
 - UNCITED claims: claim sentences with no marker. Sentences that only say what the sources do
-  NOT cover are exempt (the prompt asks for them) and reported separately.
+  NOT cover are exempt (the prompt asks for them) and reported separately; so are questions
+  ("Is corroboration required?"), which assert nothing.
 - QUOTES: a phrase in quotation marks (3+ words) must occur in a source it cites, verbatim up to
   case, whitespace and punctuation (part by part if elided with "..."). A cheap, exact
   faithfulness check where the model claims to be using the Court's own words.
@@ -231,7 +232,9 @@ def verify_answer(answer: str, sources: Sequence[Source]) -> VerificationReport:
         labels = labels_in(text)
         words = _MARKER.sub("", text).split()
         is_meta = bool(_META.search(text))
-        is_claim = len(words) >= _MIN_CLAIM_WORDS and not (is_meta and not labels)
+        is_question = " ".join(words).rstrip("\"”’')]" + _EMPHASIS).endswith("?")
+        is_claim = (len(words) >= _MIN_CLAIM_WORDS and not is_question
+                    and not (is_meta and not labels))
         sentences.append(Sentence(i, text, labels, is_claim, is_meta))
         for label in labels:
             src = by_label.get(label)

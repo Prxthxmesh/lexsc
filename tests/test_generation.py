@@ -1,12 +1,14 @@
 """Tests for lexsc.generation.prompts and lexsc.generation.generate (Phase 7).
 
-No network: a FakeLLM yields litellm-shaped stream chunks (dicts), RatePacer gets a fake
-clock, ResponseCache writes to tmp_path. Settings come from the real settings.yaml so the
-llm section is validated too.
+No network: FakeLLM yields litellm-shaped stream chunks (text prompts), FakeJSONLLM returns a
+non-streamed structured answer (answer-v3), RatePacer gets a fake clock, ResponseCache writes
+to tmp_path. Settings come from the real settings.yaml so the llm section is validated too;
+each path pins its own prompt version, so switching the default does not change the tests.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -26,12 +28,17 @@ from lexsc.generation.prompts import (
     ABSTAIN_MESSAGES,
     ABSTAIN_TOKEN,
     DISCLAIMER,
+    AnswerSentence,
+    answer_schema,
     build_messages,
     get_prompt,
     location_of,
     make_sources,
+    parse_structured,
     prompt_fingerprint,
+    render_sentences,
 )
+from lexsc.generation.verify import verify_answer
 
 PAYLOAD = {
     "doc_id": "2022_5_863_888", "chunk_id": "c1", "method": "paragraph", "para_start": 16,
@@ -39,7 +46,8 @@ PAYLOAD = {
     "citation": "[2022] 5 S.C.R. 863", "year": 2022, "decision_date": "2022-03-02",
     "text": "made voluntarily by the deceased,\nconviction can be based solely on it.",
 }  # fmt: skip
-CFG = settings.llm.model_copy(update={"cache_dir": None})
+CFG = settings.llm.model_copy(update={"cache_dir": None, "prompt_version": "answer-v2"})
+CFG_JSON = settings.llm.model_copy(update={"cache_dir": None, "prompt_version": "answer-v3"})
 QUESTION = "Can a conviction rest solely on a dying declaration?"
 
 
@@ -135,7 +143,7 @@ def test_prompt_registry_and_fingerprint() -> None:
     edited = replace(prompt, system=prompt.system + " Be brief.")
     assert prompt_fingerprint(edited) != prompt_fingerprint(prompt)  # edit without bump shows
     assert prompt_fingerprint(get_prompt("answer-v2")) != prompt_fingerprint(prompt)
-    with pytest.raises(KeyError, match="answer-v1, answer-v2"):
+    with pytest.raises(KeyError, match="answer-v1, answer-v2, answer-v3"):
         get_prompt("answer-v9")
 
 
@@ -278,3 +286,123 @@ def test_pacer_settles_estimates_and_waits_for_tokens() -> None:
     pacer.acquire(4000)  # 3500 + 4000 <= 8000: no wait
     pacer.acquire(4000)  # would be 11500: wait until the t=0 entry expires
     assert clock.slept == [55.0]
+
+
+# ---------------------------------------------------------------- structured (answer-v3)
+
+
+def test_answer_schema_is_strict_with_a_label_enum() -> None:
+    fmt = answer_schema(["S1", "S2"])
+    assert fmt["type"] == "json_schema" and fmt["json_schema"]["strict"] is True
+    schema = fmt["json_schema"]["schema"]
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == ["insufficient", "sentences"]
+    item = schema["properties"]["sentences"]["items"]
+    assert item["required"] == ["text", "sources"] and item["additionalProperties"] is False
+    assert item["properties"]["sources"]["items"]["enum"] == ["S1", "S2"]
+    with pytest.raises(ValueError):
+        answer_schema([])
+
+
+def test_parse_structured_is_defensive() -> None:
+    raw = json.dumps({"insufficient": False, "sentences": [
+        {"text": "It can be the sole basis [S1].", "sources": ["S1", "S9", "S1"]},
+        {"text": "   ", "sources": ["S1"]},
+        {"text": "The sources do not address appeals.", "sources": []},
+    ]})  # fmt: skip
+    parsed = parse_structured(raw, ["S1", "S2"])
+    assert not parsed.insufficient
+    assert parsed.sentences == (
+        AnswerSentence("It can be the sole basis.", ("S1",)),  # inline marker stripped, S9 out
+        AnswerSentence("The sources do not address appeals.", ()),
+    )
+    assert parse_structured('{"insufficient": true, "sentences": []}', ["S1"]).insufficient
+    for bad in ("not json", '{"x": 1}', '{"sentences": [1]}'):
+        with pytest.raises(ValueError):
+            parse_structured(bad, ["S1"])
+
+
+def test_render_sentences_places_markers_before_the_stop() -> None:
+    text = render_sentences([
+        AnswerSentence("It can be the sole basis of conviction.", ("S1", "S3")),
+        AnswerSentence("It must be \u201ctrue and voluntary.\u201d", ("S2",)),
+        AnswerSentence("Is it binding?", ("S2",)),
+        AnswerSentence("The sources do not address appeals", ()),
+    ])  # fmt: skip
+    assert text == ("It can be the sole basis of conviction [S1][S3]. "
+                    "It must be \u201ctrue and voluntary.\u201d [S2] "
+                    "Is it binding [S2]? "
+                    "The sources do not address appeals.")
+    report = verify_answer(text, make_sources([PAYLOAD, PAYLOAD, PAYLOAD]))
+    assert [s.labels for s in report.sentences] == [("S1", "S3"), ("S2",), ("S2",), ()]
+
+
+class FakeJSONLLM:
+    """Non-streamed structured reply (what Groq returns for response_format json_schema)."""
+
+    def __init__(self, content: str, finish: str = "stop") -> None:
+        self.content, self.finish = content, finish
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
+        message = {"content": self.content, "reasoning": "HIDDEN-REASONING"}
+        return {"choices": [{"message": message, "finish_reason": self.finish}],
+                "usage": {"prompt_tokens": 2800, "completion_tokens": 250}}
+
+
+GOOD_JSON = json.dumps({"insufficient": False, "sentences": [
+    {"text": "A dying declaration can be the sole basis of conviction.", "sources": ["S1"]},
+    {"text": "Corroboration is a rule of prudence.", "sources": ["S2", "S1"]},
+]})  # fmt: skip
+
+
+def test_json_answer_is_constrained_rendered_and_sentence_streamed() -> None:
+    llm = FakeJSONLLM(GOOD_JSON)
+    result, tokens, kinds = run(Generator(CFG_JSON, complete=llm), rerank_result(n=2))
+    assert kinds == ["sources", "token", "token", "done"]  # one event per sentence
+    assert result.answer == ("A dying declaration can be the sole basis of conviction [S1]. "
+                             "Corroboration is a rule of prudence [S2][S1].")
+    assert tokens == result.answer and "HIDDEN-REASONING" not in result.display
+    assert result.usage.cost_usd == pytest.approx(CFG_JSON.cost_usd(2800, 250))
+    assert result.timings_ms["ttft"] == result.timings_ms["llm"]  # no streaming: honest TTFT
+    sent = llm.calls[0]
+    assert sent["stream"] is False and sent["extra_body"] == {"include_reasoning": False}
+    enum = sent["response_format"]["json_schema"]["schema"]["properties"]["sentences"]
+    assert enum["items"]["properties"]["sources"]["items"]["enum"] == ["S1", "S2"]
+    assert verify_answer(result.answer, result.sources).uncited_claims == []
+
+
+def test_json_insufficient_is_a_model_abstention() -> None:
+    llm = FakeJSONLLM('{"insufficient": true, "sentences": []}')
+    result, tokens, _ = run(Generator(CFG_JSON, complete=llm), rerank_result())
+    assert (result.status, result.abstain_reason, tokens) == ("abstained", "model_declined", "")
+    assert result.usage.cost_usd > 0
+
+
+@pytest.mark.parametrize(("content", "finish"), [("{not json", "stop"), (GOOD_JSON[:40], "length")])
+def test_bad_or_truncated_json_fails_closed_and_is_not_cached(tmp_path: Path, content: str,
+                                                              finish: str) -> None:
+    gen = Generator(CFG_JSON, complete=FakeJSONLLM(content, finish), cache=ResponseCache(tmp_path))
+    result, tokens, _ = run(gen, rerank_result())
+    assert (result.status, result.abstain_reason, tokens) == ("abstained", "invalid_output", "")
+    assert result.truncated == (finish == "length")
+    assert list(tmp_path.rglob("*.json")) == []
+    assert result.display == ABSTAIN_MESSAGES["invalid_output"]
+
+
+def test_json_answers_are_cached_and_replayed(tmp_path: Path) -> None:
+    llm = FakeJSONLLM(GOOD_JSON)
+    gen = Generator(CFG_JSON, complete=llm, cache=ResponseCache(tmp_path))
+    first = gen.answer(QUESTION, rerank_result(n=2))
+    second = gen.answer(QUESTION, rerank_result(n=2))
+    assert (first.cached, second.cached, len(llm.calls)) == (False, True, 1)
+    assert second.answer == first.answer and second.usage.cost_usd == 0.0
+
+
+def test_text_and_json_prompts_never_share_cache_entries(tmp_path: Path) -> None:
+    cache = ResponseCache(tmp_path)
+    run(Generator(CFG, complete=FakeLLM(["Yes [S1]."]), cache=cache), rerank_result())
+    llm = FakeJSONLLM(GOOD_JSON)
+    run(Generator(CFG_JSON, complete=llm, cache=cache), rerank_result(n=2))
+    assert len(llm.calls) == 1 and len(list(tmp_path.rglob("*.json"))) == 2
